@@ -1,0 +1,5 @@
+{
+  "title": "Round driver",
+  "description": "Chains sessions: after a managed round ends, a fresh session starts the next round with your prompt.",
+  "detail": "Event-driven round rotation for unattended agent loops. Sessions whose title starts with the configured prefix are managed; after their turn ends the plugin spawns a fresh session, names it with the prefix, attaches the workspace, and injects the next round's prompt. Interactive chats and subagents are never managed and never block a spawn. Configure prompt/promptFile, titlePrefix, cwd, maxConcurrent and spawnOnAbort; it ships disabled."
+}

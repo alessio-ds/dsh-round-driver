@@ -1,0 +1,18 @@
+# Bundle patch for dsh-round-driver. `install_bundle` copies this into the
+# profile's cordis.patch.yml; the plugin stays disabled until you enable it and
+# set your own prompt/titlePrefix/cwd. The values below are generic defaults.
+- insert:
+    - id: round-driver
+      name: dsh-round-driver
+      config:
+        enabled: false
+        autoStart: true
+        titlePrefix: round
+        prompt: "Continue the work from the previous session. Read the handoff files first."
+        promptFile: ""
+        cwd: ""
+        agentPreset: ""
+        maxConcurrent: 1
+        spawnDelaySeconds: 60
+        spawnOnAbort: false
+        ledgerPath: ""
