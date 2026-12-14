@@ -5,7 +5,11 @@ window.__ModuleLoader__.load({
     const h = React.createElement;
 
     const PAGE_ID = 'round-driver';
-    const DASHBOARD_URL = 'http://127.0.0.1:8090/api/round-driver';
+    // The page runs in the browser, so 127.0.0.1 is the browser's own machine.
+    // Use the hostname the GUI was opened with (e.g. a tailscale name) instead.
+    const DASHBOARD_HOST =
+      (typeof window !== 'undefined' && window.location && window.location.hostname) || '127.0.0.1';
+    const DASHBOARD_URL = `http://${DASHBOARD_HOST}:8090/api/round-driver`;
 
     const ROW_KEY = 'dsh-round-driver#include:round-driver';
 
