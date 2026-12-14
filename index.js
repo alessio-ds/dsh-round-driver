@@ -73,7 +73,7 @@ function apply(ctx, config) {
     const entries = [];
     try {
       if (!existsSync(ledger)) return entries;
-      for (const line of readFileSync(ledger, "utf8").splitlines()) {
+      for (const line of readFileSync(ledger, "utf8").split("\n")) {
         if (!line.trim()) continue;
         try {
           entries.push(JSON.parse(line));
