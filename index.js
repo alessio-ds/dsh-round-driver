@@ -259,7 +259,7 @@ function apply(ctx, config) {
   }, "round-driver lifecycle");
 
   // Status route for the client page: same-origin, no CORS, no dashboard.
-  if (typeof ctx.inject === "function") ctx.inject(["webServer"], () => {
+  if (typeof ctx.inject === "function") ctx.inject(["webServer"], (webCtx) => {
     const handler = (req, res) => {
       if (req.method !== "GET" && req.method !== "HEAD") {
         res.writeHead(405, { allow: "GET, HEAD" });
@@ -284,8 +284,8 @@ function apply(ctx, config) {
       res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
       res.end(JSON.stringify(payload));
     };
-    ctx.effect(
-      () => ctx.webServer.register({ kind: "exact", path: "/round-driver/api/status", handler }),
+    webCtx.effect(
+      () => webCtx.webServer.register({ kind: "exact", path: "/round-driver/api/status", handler }),
       "round-driver: status route",
     );
   });

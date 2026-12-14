@@ -20,7 +20,7 @@ function makeHarness() {
       return callback() ?? (() => {});
     },
     inject(names, callback) {
-      return callback();
+      return callback(this);
     },
     webServer: { register: () => () => {} },
     get(name) {
