@@ -44,6 +44,13 @@ The bundled patch ships **disabled** (`enabled: false`) so installing it cannot
 start spawning by surprise. Configure `promptFile`, `titlePrefix` and `cwd`
 first, then enable it.
 
+## Web UI
+
+The Plugins page shows this plugin's configuration form (the
+`plugins.row.config` slot): every field above can be edited there, and a
+start/stop button pauses spawning without disabling the plugin row. The client
+entry (`client.js`) is a hand-written module loaded at runtime — no build step.
+
 ## Configuration
 
 | field | default | meaning |
@@ -60,7 +67,7 @@ first, then enable it.
 | `spawnOnAbort` | `false` | Spawn even when the round was stopped by the user. |
 | `ledgerPath` | `` | JSONL ledger (empty: `<cwd>/.round-driver.jsonl` or `~/.dsh/round-driver.jsonl`). |
 
-### Example: a hunter round
+### Example: an unattended hunt
 
 ```yaml
 - id: round-driver
@@ -68,14 +75,14 @@ first, then enable it.
   config:
     enabled: true
     autoStart: true
-    titlePrefix: "xmrslaves hunter round"
-    promptFile: "/root/xmrslaves/data/new_session_prompt.md"
-    cwd: "/root/xmrslaves"
+    titlePrefix: "hunter round"
+    promptFile: "/home/you/work/data/round_prompt.md"
+    cwd: "/home/you/work"
     agentPreset: "standard"
     maxConcurrent: 1
     spawnDelaySeconds: 60
     spawnOnAbort: false
-    ledgerPath: "/root/xmrslaves/data/round_driver.jsonl"
+    ledgerPath: "/home/you/work/data/round_driver.jsonl"
 ```
 
 The round's prompt should tell the round to do exactly one unit of work and

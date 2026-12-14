@@ -2,30 +2,35 @@
   "name": "dsh-round-driver",
   "version": "0.1.0",
   "private": true,
-  "description": "Event-driven session round chaining for DeepSeek Harness: after a round ends, a fresh session is spawned with the next round's prompt.",
   "type": "module",
+  "description": "Event-driven session round chaining for DeepSeek Harness.",
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
     }
   },
   "files": [
     "index.js",
+    "client.js",
     "cordis.patch.yml",
-    "locale",
+    "locale/*.json",
     "docs",
-    "icon.svg",
-    "README.md",
-    "SPEC.md",
-    "LICENSE"
+    "icon.svg"
   ],
   "scripts": {
     "test": "node --test"
-  },
-  "license": "MIT"
+  }
 }
