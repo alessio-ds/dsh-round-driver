@@ -66,6 +66,7 @@ function config(dir, overrides = {}) {
     spawnDelaySeconds: 0,
     spawnOnAbort: false,
     ledgerPath: join(dir, "ledger.jsonl"),
+    configFile: join(dir, "config.json"),
     ...overrides,
   };
 }
@@ -149,8 +150,8 @@ test("serves status with config, rounds and sessions", async () => {
   const json = JSON.parse(body);
   assert.equal(json.enabled, true);
   assert.equal(json.rounds, 1);
-  assert.equal(json.config.titlePrefix, "round");
-  assert.deepEqual(json.sessions.map((entry) => entry.id), ["s1"]);
+  assert.equal(json.chains[0].titlePrefix, "round");
+  assert.deepEqual(json.chains[0].sessions.map((entry) => entry.id), ["s1"]);
 });
 
 test("saves config overrides to the plugin config file", async () => {
@@ -168,17 +169,18 @@ test("saves config overrides to the plugin config file", async () => {
   let body = "";
   const res = { writeHead() {}, end(chunk) { body = chunk; } };
   const done = route.handler(req, res);
-  listeners.data(Buffer.from(JSON.stringify({ enabled: false, titlePrefix: "x", maxConcurrent: 2 })));
+  listeners.data(Buffer.from(JSON.stringify({ enabled: false, chains: [{ id: "x", titlePrefix: "x", maxConcurrent: 2 }] })));
   listeners.end();
   await done;
   const json = JSON.parse(body);
   assert.equal(json.ok, true);
   assert.equal(json.config.enabled, false);
-  assert.equal(json.config.titlePrefix, "x");
-  const stored = JSON.parse(readFileSync(join(dir, "round-driver.config.json"), "utf8"));
+  assert.equal(json.config.chains[0].titlePrefix, "x");
+  assert.equal(json.config.chains[0].maxConcurrent, 2);
+  const stored = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
   assert.equal(stored.enabled, false);
-  assert.equal(stored.maxConcurrent, 2);
-  assert.ok(existsSync(join(dir, "round-driver.config.json")));
+  assert.equal(stored.chains[0].titlePrefix, "x");
+  assert.ok(existsSync(join(dir, "config.json")));
 });
 
 test("client registers the sidebar page and the row config", async () => {
@@ -194,7 +196,6 @@ test("client registers the sidebar page and the row config", async () => {
     },
   });
   const names = registered.map((entry) => entry.name);
-  assert.ok(names.includes("plugins.row.config"));
   assert.ok(names.includes("sidebar.panellist"));
   assert.ok(names.includes("main"));
 });

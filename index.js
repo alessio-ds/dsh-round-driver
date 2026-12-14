@@ -9,23 +9,30 @@ import z from "@deepseek-ai/schemastery";
 const name = "round-driver";
 const inject = ["agents", "sessions", "sessionController", "sessionTitle"];
 
+const Chain = z.object({
+  id: z.string().default("default"),
+  enabled: z.boolean().default(true),
+  titlePrefix: z.string().default("round"),
+  promptFile: z.string().default(""),
+  prompt: z.string().default(""),
+  cwd: z.string().default(""),
+  agentPreset: z.string().default(""),
+  maxConcurrent: z.number().step(1).min(1).max(8).default(1),
+  spawnDelaySeconds: z.number().step(1).min(0).max(600).default(60),
+  spawnOnAbort: z.boolean().default(false),
+  ledgerPath: z.string().default(""),
+});
+
 const Config = z.object({
-  enabled: z.boolean().default(true).description("Drive rounds; disable to stop all spawning."),
-  autoStart: z.boolean().default(true).description("On activation, start one round if nothing is running."),
-  titlePrefix: z.string().default("round").description("Display title prefix for sessions this driver creates."),
-  prompt: z.string().default("").description("Inline first message for a spawned session (used when promptFile is empty)."),
-  promptFile: z.string().default("").description("Path read at spawn time; its content becomes the first message."),
-  cwd: z.string().default("").description("Working directory for spawned sessions (empty = Host default workspace)."),
-  agentPreset: z.string().default("").description("Agent preset for spawned sessions (empty = Host default)."),
-  maxConcurrent: z.number().step(1).min(1).max(8).default(1).description("Maximum managed sessions allowed to run at once."),
-  spawnDelaySeconds: z.number().step(1).min(0).max(600).default(60).description("Delay before spawning after a round ends."),
-  spawnOnAbort: z.boolean().default(false).description("Spawn a successor even when the round was stopped by the user."),
-  ledgerPath: z.string().default("").description("JSONL spawn ledger; empty = <cwd>/.round-driver.jsonl or ~/.dsh/round-driver.jsonl."),
+  enabled: z.boolean().default(true).description("Global switch; off stops every chain."),
+  autoStart: z.boolean().default(true).description("On activation, start one round per idle chain."),
+  stateDir: z.string().default("").description("Directory for ledgers; empty = ~/.local/state/dsh-round-driver."),
+  configFile: z.string().default("").description("Where overrides are saved; empty = ~/.config/dsh-round-driver/config.json."),
+  chains: z.array(Chain).default([]).description("Independent round chains, one per workspace/prompt."),
 });
 
 const SESSION_DIR = join(homedir(), ".dsh", "sessions");
-const TURN = "turn/end";
-const FIELDS = ["enabled", "autoStart", "titlePrefix", "prompt", "promptFile", "cwd", "agentPreset", "maxConcurrent", "spawnDelaySeconds", "spawnOnAbort", "ledgerPath"];
+const CHAIN_FIELDS = ["id", "enabled", "titlePrefix", "promptFile", "prompt", "cwd", "agentPreset", "maxConcurrent", "spawnDelaySeconds", "spawnOnAbort", "ledgerPath"];
 
 function pad(n) {
   return String(n).padStart(2, "0");
@@ -35,32 +42,59 @@ function formatLocal(date) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function configPathFor(ledgerPath) {
-  return resolve(dirname(ledgerPath), "round-driver.config.json");
+function defaultStateDir() {
+  return join(homedir(), ".local", "state", "dsh-round-driver");
 }
 
-function ledgerPathFor(config) {
-  if (config.ledgerPath) return resolve(config.ledgerPath);
-  if (config.cwd) return resolve(config.cwd, ".round-driver.jsonl");
-  return join(homedir(), ".dsh", "round-driver.jsonl");
+function defaultConfigFile() {
+  return join(homedir(), ".config", "dsh-round-driver", "config.json");
 }
 
-function loadConfig(config) {
-  const path = configPathFor(ledgerPathFor(config));
-  if (!existsSync(path)) return { ...config };
+function normalizeConfig(raw) {
+  const config = { ...raw };
+  config.stateDir = config.stateDir || defaultStateDir();
+  config.configFile = config.configFile || defaultConfigFile();
+  if (!Array.isArray(config.chains) || config.chains.length === 0) {
+    if (raw.titlePrefix || raw.promptFile || raw.ledgerPath) {
+      config.chains = [{
+        id: "default",
+        enabled: raw.enabled ?? true,
+        titlePrefix: raw.titlePrefix ?? "round",
+        promptFile: raw.promptFile ?? "",
+        prompt: raw.prompt ?? "",
+        cwd: raw.cwd ?? "",
+        agentPreset: raw.agentPreset ?? "",
+        maxConcurrent: raw.maxConcurrent ?? 1,
+        spawnDelaySeconds: raw.spawnDelaySeconds ?? 60,
+        spawnOnAbort: raw.spawnOnAbort ?? false,
+        ledgerPath: raw.ledgerPath ?? "",
+      }];
+    } else {
+      config.chains = [];
+    }
+  }
+  return config;
+}
+
+function loadConfig(loaderConfig) {
+  const base = normalizeConfig(loaderConfig);
+  if (!existsSync(base.configFile)) return base;
   try {
-    return { ...config, ...JSON.parse(readFileSync(path, "utf8")) };
+    return normalizeConfig({ ...base, ...JSON.parse(readFileSync(base.configFile, "utf8")) });
   } catch {
-    return { ...config };
+    return base;
   }
 }
 
-function saveConfig(config, patch) {
-  const merged = { ...config, ...patch };
-  const path = configPathFor(ledgerPathFor(config));
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify(merged, null, 2));
-  return merged;
+function saveConfig(config) {
+  mkdirSync(dirname(config.configFile), { recursive: true });
+  writeFileSync(config.configFile, JSON.stringify(config, null, 2));
+  return config;
+}
+
+function ledgerFor(chain, config) {
+  if (chain.ledgerPath) return resolve(chain.ledgerPath);
+  return join(config.stateDir, chain.id || "default", "ledger.jsonl");
 }
 
 function readLedger(path) {
@@ -123,7 +157,6 @@ function summarizeLog(logPath) {
   let activeMs = 0;
   let turnStart = 0;
   let lastTurnEndAt = 0;
-  const turns = [];
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     let event;
@@ -138,10 +171,7 @@ function summarizeLog(logPath) {
     }
     if (event.type === "turn/end") {
       lastTurnEndAt = event.time;
-      if (turnStart && event.time > turnStart) {
-        activeMs += event.time - turnStart;
-        turns.push({ start: turnStart, end: event.time });
-      }
+      if (turnStart && event.time > turnStart) activeMs += event.time - turnStart;
       turnStart = 0;
       continue;
     }
@@ -153,28 +183,28 @@ function summarizeLog(logPath) {
       }
     }
   }
-  return { tokens, outputTokens, activeMs, turns, lastTurnEndAt, active: turnStart > 0 };
+  return { tokens, outputTokens, activeMs, lastTurnEndAt, active: turnStart > 0 };
 }
 
-function lastRoundTurn(logPath) {
-  const summary = summarizeLog(logPath);
-  return { active: summary.active, lastTurnEndAt: summary.lastTurnEndAt };
-}
-
-function apply(ctx, config) {
+function apply(ctx, loaderConfig) {
   const logger = ctx.logger;
-  let current = loadConfig(config);
-  const ledgerPath = ledgerPathFor(current);
-  const managed = new Set(readLedger(ledgerPath).map((entry) => entry.sessionId));
-  const turns = new Map();
+  let config = loadConfig(loaderConfig);
+  const turnState = new Map();
   const usage = new Map();
-  const turnStartAt = new Map();
-  let timer = null;
-  let pending = false;
+  const chainBySession = new Map();
+  const timers = new Map();
+  const pending = new Set();
   let disposed = false;
 
   const titleService = () => ctx.get("sessionTitle");
   const agentsService = () => ctx.get("agents");
+
+  function refreshIndex() {
+    chainBySession.clear();
+    for (const chain of config.chains) {
+      for (const entry of readLedger(ledgerFor(chain, config))) chainBySession.set(entry.sessionId, chain.id);
+    }
+  }
 
   function logFor(sessionId) {
     const cached = usage.get(sessionId);
@@ -187,16 +217,18 @@ function apply(ctx, config) {
     return summary;
   }
 
-  function ledgerEntries() {
-    return readLedger(ledgerPath);
+  function chainFor(sessionId) {
+    const id = chainBySession.get(sessionId);
+    return config.chains.find((chain) => chain.id === id) ?? null;
   }
 
-  function managedActive() {
+  function managedActive(chain) {
     const agents = agentsService();
     const now = Date.now();
     const active = [];
-    for (const sessionId of managed) {
-      if (turns.has(sessionId)) {
+    for (const entry of readLedger(ledgerFor(chain, config))) {
+      const sessionId = entry.sessionId;
+      if (turnState.has(sessionId)) {
         active.push(sessionId);
         continue;
       }
@@ -205,144 +237,142 @@ function apply(ctx, config) {
         active.push(sessionId);
         continue;
       }
-      const path = sessionLogPath(sessionId);
-      if (!path) continue;
-      const info = lastRoundTurn(path);
-      if (info.active && now - info.lastTurnEndAt < 12 * 60 * 60 * 1000) active.push(sessionId);
+      const summary = logFor(sessionId);
+      if (summary?.active && now - summary.lastTurnEndAt < 12 * 60 * 60 * 1000) active.push(sessionId);
     }
     return active;
   }
 
-  function totals() {
+  function chainTotals(chain) {
     let tokens = 0;
     let outputTokens = 0;
     let activeMs = 0;
     let lastTurnEndAt = 0;
-    for (const sessionId of managed) {
-      const summary = logFor(sessionId);
+    let durations = 0;
+    let durationSum = 0;
+    for (const entry of readLedger(ledgerFor(chain, config))) {
+      const summary = logFor(entry.sessionId);
       if (!summary) continue;
       tokens += summary.tokens;
       outputTokens += summary.outputTokens;
       activeMs += summary.activeMs;
       lastTurnEndAt = Math.max(lastTurnEndAt, summary.lastTurnEndAt);
+      if (summary.activeMs > 0) {
+        durations += 1;
+        durationSum += summary.activeMs;
+      }
     }
-    const entries = ledgerEntries();
-    const rounds = entries.length;
-    const durations = entries
-      .map((entry) => {
-        const summary = logFor(entry.sessionId);
-        return summary ? summary.activeMs : 0;
-      })
-      .filter((value) => value > 0);
-    const avgRoundMs = durations.length ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length) : 0;
-    return { tokens, outputTokens, activeMs, lastTurnEndAt, rounds, avgRoundMs };
+    return {
+      tokens,
+      outputTokens,
+      activeMs,
+      lastTurnEndAt,
+      avgRoundMs: durations ? Math.round(durationSum / durations) : 0,
+      rounds: readLedger(ledgerFor(chain, config)).length,
+    };
   }
 
-  function readPrompt() {
-    if (current.promptFile) return readFileSync(current.promptFile, "utf8");
-    return current.prompt;
+  function readPrompt(chain) {
+    if (chain.promptFile) return readFileSync(chain.promptFile, "utf8");
+    return chain.prompt;
   }
 
-  function appendLedger(entry) {
+  function appendLedger(chain, entry) {
     try {
-      mkdirSync(dirname(ledgerPath), { recursive: true });
-      appendFileSync(ledgerPath, JSON.stringify(entry) + "\n");
+      const path = ledgerFor(chain, config);
+      mkdirSync(dirname(path), { recursive: true });
+      appendFileSync(path, JSON.stringify(entry) + "\n");
     } catch (error) {
       logger.warn(`round-driver: ledger write failed: ${String(error)}`);
     }
   }
 
-  async function spawn(parent) {
-    if (disposed || pending) return;
-    pending = true;
+  async function spawn(chain, parent) {
+    if (disposed || pending.has(chain.id)) return;
+    pending.add(chain.id);
     try {
       const sessionId = `session-${randomUUID()}`;
       const controller = ctx.get("sessionController");
       await controller.create({
         sessionId,
-        ...(current.cwd ? { cwd: current.cwd } : {}),
-        ...(current.agentPreset ? { agentPreset: current.agentPreset } : {}),
+        ...(chain.cwd ? { cwd: chain.cwd } : {}),
+        ...(chain.agentPreset ? { agentPreset: chain.agentPreset } : {}),
       });
       const resolved = await controller.resolveAgent(sessionId);
       if (resolved && "error" in resolved) throw resolved.error;
       const agent = resolved?.agent ?? agentsService()?.get(sessionId);
       if (!agent) throw new Error(`agent ${sessionId} not resolvable`);
-      const title = `${current.titlePrefix} · ${formatLocal(new Date())}`;
       try {
-        titleService()?.rename(agent.session, title);
+        titleService()?.rename(agent.session, `${chain.titlePrefix} · ${formatLocal(new Date())}`);
       } catch (error) {
         logger.warn(`round-driver: title rename failed: ${String(error)}`);
       }
-      if (current.cwd) {
+      if (chain.cwd) {
         try {
           const registry = ctx.get("workspaceRegistry");
-          const workspace = await registry?.resolveByPath(current.cwd);
+          const workspace = await registry?.resolveByPath(chain.cwd);
           await workspace?.attachSession(sessionId);
         } catch (error) {
           logger.warn(`round-driver: workspace attach failed: ${String(error)}`);
         }
       }
-      const text = readPrompt();
+      const text = readPrompt(chain);
       if (!text.trim()) throw new Error("empty prompt");
       const message = createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } });
       agent.followup(message);
       await ctx.sessions.flush(agent.session);
-      managed.add(sessionId);
-      appendLedger({ sessionId, parent: parent ?? null, at: Date.now() });
-      logger.info(`round-driver: spawned ${sessionId} (parent ${parent ?? "none"})`);
+      appendLedger(chain, { sessionId, parent: parent ?? null, at: Date.now() });
+      chainBySession.set(sessionId, chain.id);
+      logger.info(`round-driver: spawned ${sessionId} for chain ${chain.id} (parent ${parent ?? "none"})`);
     } catch (error) {
       logger.warn(`round-driver: spawn failed: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
-      pending = false;
+      pending.delete(chain.id);
     }
   }
 
-  function scheduleSpawn(parent) {
-    if (!current.enabled || disposed || timer !== null || pending) return;
-    timer = setTimeout(async () => {
-      timer = null;
-      if (disposed || !current.enabled) return;
-      if (managedActive().length >= current.maxConcurrent) {
-        logger.info("round-driver: gate busy, no spawn");
-        return;
-      }
-      const last = ledgerEntries().at(-1);
+  function scheduleSpawn(chain, parent) {
+    if (!config.enabled || !chain.enabled || disposed || timers.has(chain.id) || pending.has(chain.id)) return;
+    timers.set(chain.id, setTimeout(async () => {
+      timers.delete(chain.id);
+      if (disposed || !config.enabled || !chain.enabled) return;
+      if (managedActive(chain).length >= chain.maxConcurrent) return;
+      const last = readLedger(ledgerFor(chain, config)).at(-1);
       if (last && last.sessionId !== parent) return;
-      await spawn(parent);
-    }, Math.max(0, current.spawnDelaySeconds) * 1000);
+      await spawn(chain, parent);
+    }, Math.max(0, chain.spawnDelaySeconds) * 1000));
   }
 
   ctx.effect(() => {
     ctx.on("session/event", (session, event) => {
-      if (disposed || !managed.has(session.id)) return;
+      const chain = chainFor(session.id);
+      if (!chain || disposed) return;
       if (event.type === "turn/start") {
-        turns.set(session.id, true);
-        turnStartAt.set(session.id, event.time ?? Date.now());
+        turnState.set(session.id, true);
         return;
       }
-      if (event.type === TURN) {
-        turns.delete(session.id);
-        turnStartAt.delete(session.id);
+      if (event.type === "turn/end") {
+        turnState.delete(session.id);
         usage.delete(session.id);
         const reason = event.data?.reason ?? {};
-        if (reason.kind === "aborted" && !current.spawnOnAbort) return;
-        if (managedActive().length >= current.maxConcurrent) return;
-        scheduleSpawn(session.id);
+        if (reason.kind === "aborted" && !chain.spawnOnAbort) return;
+        if (managedActive(chain).length >= chain.maxConcurrent) return;
+        scheduleSpawn(chain, session.id);
         return;
       }
       if (event.type === "assistant/message") usage.delete(session.id);
     });
     ctx.on("agent/status", (agent, status) => {
-      if (!agent || !managed.has(agent.id)) return;
-      if (status === "idle" && !turns.has(agent.id)) {
-        if (managedActive().length >= current.maxConcurrent) return;
-        scheduleSpawn(agent.id);
-      }
+      if (!agent || disposed || status !== "idle") return;
+      const chain = chainFor(agent.id);
+      if (!chain || turnState.has(agent.id)) return;
+      if (managedActive(chain).length >= chain.maxConcurrent) return;
+      scheduleSpawn(chain, agent.id);
     });
     return () => {
       disposed = true;
-      if (timer !== null) clearTimeout(timer);
-      timer = null;
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
     };
   }, "round-driver lifecycle");
 
@@ -351,37 +381,50 @@ function apply(ctx, config) {
       kind: "exact",
       path: "/round-driver/api/status",
       handler: (req, res) => {
-        const entries = ledgerEntries();
-        const status = {
-          enabled: current.enabled,
-          autoStart: current.autoStart,
-          active: managedActive().length > 0,
-          activeSession: managedActive()[0] ?? null,
-          activeSessions: managedActive(),
-          rounds: entries.length,
-          lastSpawnAt: entries.at(-1)?.at ?? null,
-          lastSpawnSession: entries.at(-1)?.sessionId ?? null,
-          tokens: totals().tokens,
-          outputTokens: totals().outputTokens,
-          tokPerSec: totals().activeMs ? Math.round((totals().tokens / (totals().activeMs / 1000)) * 100) / 100 : 0,
-          activeMs: totals().activeMs,
-          avgRoundMs: totals().avgRoundMs,
-          lastTurnEndAt: totals().lastTurnEndAt,
-          nextRound: current.enabled ? "when a managed round ends" : "disabled",
-          config: current,
-          sessions: entries.map((entry) => {
-            const summary = logFor(entry.sessionId);
-            return {
-              id: entry.sessionId,
-              at: entry.at,
-              active: managedActive().includes(entry.sessionId),
-              lastEvent: summary ? (summary.active ? "turn/start" : "turn/end") : null,
-              tokens: summary?.tokens ?? 0,
-            };
-          }),
+        const chains = config.chains.map((chain) => {
+          const totals = chainTotals(chain);
+          const entries = readLedger(ledgerFor(chain, config));
+          const activeSessions = managedActive(chain);
+          return {
+            id: chain.id,
+            enabled: chain.enabled,
+            titlePrefix: chain.titlePrefix,
+            promptFile: chain.promptFile,
+            prompt: chain.prompt,
+            cwd: chain.cwd,
+            agentPreset: chain.agentPreset,
+            maxConcurrent: chain.maxConcurrent,
+            spawnDelaySeconds: chain.spawnDelaySeconds,
+            spawnOnAbort: chain.spawnOnAbort,
+            ledgerPath: ledgerFor(chain, config),
+            active: activeSessions.length > 0,
+            activeSessions,
+            rounds: entries.length,
+            lastSpawnAt: entries.at(-1)?.at ?? null,
+            lastSpawnSession: entries.at(-1)?.sessionId ?? null,
+            tokens: totals.tokens,
+            tokPerSec: totals.activeMs ? Math.round((totals.tokens / (totals.activeMs / 1000)) * 100) / 100 : 0,
+            avgRoundMs: totals.avgRoundMs,
+            lastTurnEndAt: totals.lastTurnEndAt,
+            sessions: entries.map((entry) => {
+              const summary = logFor(entry.sessionId);
+              return { id: entry.sessionId, at: entry.at, active: activeSessions.includes(entry.sessionId), tokens: summary?.tokens ?? 0 };
+            }),
+          };
+        });
+        const aggregate = {
+          enabled: config.enabled,
+          autoStart: config.autoStart,
+          stateDir: config.stateDir,
+          configFile: config.configFile,
+          chains,
+          rounds: chains.reduce((sum, chain) => sum + chain.rounds, 0),
+          tokens: chains.reduce((sum, chain) => sum + chain.tokens, 0),
+          tokPerSec: chains.reduce((sum, chain) => sum + chain.tokens, 0) / Math.max(1, chains.reduce((sum, chain) => sum + chain.avgRoundMs * chain.rounds, 0) / 1000),
+          active: chains.some((chain) => chain.active),
         };
         res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify(status));
+        res.end(JSON.stringify(aggregate));
       },
     }));
   });
@@ -399,18 +442,23 @@ function apply(ctx, config) {
           reply(405, { error: "method not allowed" });
           return;
         }
-        const patch = {};
         try {
-          const body = await readBody(req);
-          const input = JSON.parse(body || "{}");
-          for (const field of FIELDS) {
-            if (!(field in input)) continue;
-            if (field === "maxConcurrent" || field === "spawnDelaySeconds") patch[field] = Math.max(field === "maxConcurrent" ? 1 : 0, Math.floor(Number(input[field]) || 0));
-            else if (field === "enabled" || field === "autoStart" || field === "spawnOnAbort") patch[field] = Boolean(input[field]);
-            else if (typeof input[field] === "string") patch[field] = input[field];
+          const input = JSON.parse(await readBody(req) || "{}");
+          const next = { ...config };
+          if (typeof input.enabled === "boolean") next.enabled = input.enabled;
+          if (typeof input.autoStart === "boolean") next.autoStart = input.autoStart;
+          if (typeof input.stateDir === "string") next.stateDir = input.stateDir || defaultStateDir();
+          if (typeof input.configFile === "string") next.configFile = input.configFile || defaultConfigFile();
+          if (Array.isArray(input.chains)) {
+            next.chains = input.chains.map((raw) => {
+              const chain = { id: String(raw.id ?? "default"), enabled: Boolean(raw.enabled), titlePrefix: String(raw.titlePrefix ?? "round"), promptFile: String(raw.promptFile ?? ""), prompt: String(raw.prompt ?? ""), cwd: String(raw.cwd ?? ""), agentPreset: String(raw.agentPreset ?? ""), maxConcurrent: Math.max(1, Math.floor(Number(raw.maxConcurrent) || 1)), spawnDelaySeconds: Math.max(0, Math.floor(Number(raw.spawnDelaySeconds) || 0)), spawnOnAbort: Boolean(raw.spawnOnAbort), ledgerPath: String(raw.ledgerPath ?? "") };
+              return chain;
+            });
           }
-          current = saveConfig(current, patch);
-          reply(200, { ok: true, config: current });
+          config = normalizeConfig(next);
+          saveConfig(config);
+          refreshIndex();
+          reply(200, { ok: true, config });
         } catch (error) {
           reply(400, { error: error instanceof Error ? error.message : String(error) });
         }
@@ -418,8 +466,14 @@ function apply(ctx, config) {
     }));
   });
 
-  if (current.enabled && current.autoStart) {
-    if (managedActive().length === 0) scheduleSpawn(ledgerEntries().at(-1)?.sessionId ?? null);
+  refreshIndex();
+
+  if (config.enabled && config.autoStart) {
+    for (const chain of config.chains) {
+      if (!chain.enabled) continue;
+      if (managedActive(chain).length > 0) continue;
+      scheduleSpawn(chain, readLedger(ledgerFor(chain, config)).at(-1)?.sessionId ?? null);
+    }
   }
 }
 
