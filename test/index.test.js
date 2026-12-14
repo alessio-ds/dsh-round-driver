@@ -1,131 +1,200 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { apply } from "../index.js";
 
-function makeCtx() {
-  const handlers = [];
-  const created = [];
+function makeHarness() {
+  const handlers = new Map();
+  const spawns = [];
   const agents = [];
+  const titles = new Map();
+  const routes = [];
   const ctx = {
     logger: { info() {}, warn() {} },
-    on(event, fn) {
-      handlers.push({ event, fn });
-      return () => {};
+    on(event, handler) {
+      handlers.set(event, handler);
+      return () => handlers.delete(event);
     },
-    effect(fn) {
-      return fn();
+    effect(callback) {
+      return callback() ?? (() => {});
     },
-    get(service) {
-      if (service === "agents") {
-        return {
-          get: (id) => agents.find((agent) => agent.id === id),
-          list: () => agents,
-        };
+    inject(names, callback) {
+      return callback(this);
+    },
+    webServer: { register: (route) => { routes.push(route); return () => {}; } },
+    get(name) {
+      if (name === "agents") {
+        return { get: (id) => agents.find((agent) => agent.id === id), list: () => agents };
       }
-      if (service === "sessionController") {
+      if (name === "sessionController") {
         return {
-          create: async (opts) => {
-            const agent = {
-              id: opts.sessionId,
-              session: { id: opts.sessionId, title: undefined },
-              status: "idle",
-              followup() {},
-            };
-            agents.push(agent);
-            created.push(opts);
-            return agent;
+          create: async (options) => {
+            spawns.push(options);
+            const session = { id: options.sessionId, snapshotEvents: () => [] };
+            agents.push({ id: options.sessionId, session, status: "idle", followup() {} });
+            return {};
           },
           resolveAgent: async (id) => ({ agent: agents.find((agent) => agent.id === id) }),
         };
       }
-      if (service === "sessionTitle") {
-        return {
-          get: (session) => session.title,
-          rename: (session, title) => {
-            session.title = title;
-          },
-        };
+      if (name === "sessionTitle") {
+        return { get: (session) => titles.get(session.id), rename: (session, title) => titles.set(session.id, title) };
       }
       return undefined;
     },
     sessions: { flush: async () => {} },
   };
-  return { ctx, handlers, created, agents };
+  return { ctx, handlers, spawns, agents, titles, routes };
 }
 
-const config = (overrides) => ({
-  enabled: true,
-  autoStart: false,
-  titlePrefix: "round",
-  prompt: "go",
-  promptFile: "",
-  cwd: "",
-  agentPreset: "",
-  maxConcurrent: 1,
-  spawnDelaySeconds: 0,
-  spawnOnAbort: false,
-  ledgerPath: join(mkdtempSync(join(tmpdir(), "rd-")), "ledger.jsonl"),
-  ...overrides,
-});
-
-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-function handler(handlers) {
-  return handlers.find((entry) => entry.event === "session/event").fn;
+function tempDir() {
+  return mkdtempSync(join(tmpdir(), "round-driver-"));
 }
 
-test("spawns a successor after a managed round ends", async () => {
-  const { ctx, handlers, created, agents } = makeCtx();
-  const cfg = config();
-  apply(ctx, cfg);
-  handler(handlers)({ id: "session-a", title: "round · 1" }, {
-    type: "turn/end",
-    data: { reason: { kind: "completed" } },
-  });
-  await wait(50);
-  assert.equal(created.length, 1);
-  assert.ok(agents[0].session.title.startsWith("round"));
-  assert.match(readFileSync(cfg.ledgerPath, "utf8"), /"parent":"session-a"/);
+function config(dir, overrides = {}) {
+  return {
+    enabled: true,
+    autoStart: false,
+    titlePrefix: "round",
+    prompt: "go",
+    promptFile: "",
+    cwd: "",
+    agentPreset: "",
+    maxConcurrent: 1,
+    spawnDelaySeconds: 0,
+    spawnOnAbort: false,
+    ledgerPath: join(dir, "ledger.jsonl"),
+    ...overrides,
+  };
+}
+
+function seedLedger(dir, ids) {
+  writeFileSync(join(dir, "ledger.jsonl"), ids.map((sessionId) => JSON.stringify({ sessionId, parent: null, at: 1 })).join("\n") + "\n");
+}
+
+function session(id) {
+  return { id, snapshotEvents: () => [] };
+}
+
+async function tick() {
+  await new Promise((resolve) => setTimeout(resolve, 40));
+}
+
+function handler(harness, event) {
+  return harness.handlers.get(event);
+}
+
+test("spawns a successor after a ledger-managed round ends", async () => {
+  const dir = tempDir();
+  seedLedger(dir, ["s1"]);
+  const harness = makeHarness();
+  apply(harness.ctx, config(dir));
+  handler(harness, "session/event")(session("s1"), { type: "turn/end", data: { reason: { kind: "completed" } } });
+  await tick();
+  assert.equal(harness.spawns.length, 1);
+  assert.match(harness.titles.get(harness.spawns[0].sessionId), /^round · /);
+  assert.match(readFileSync(join(dir, "ledger.jsonl"), "utf8"), /"parent":"s1"/);
 });
 
-test("does not spawn after an aborted round", async () => {
-  const { ctx, handlers, created } = makeCtx();
-  apply(ctx, config());
-  handler(handlers)({ id: "session-a", title: "round · 1" }, {
-    type: "turn/end",
-    data: { reason: { kind: "aborted" } },
-  });
-  await wait(50);
-  assert.equal(created.length, 0);
+test("ignores sessions that are not in the ledger", async () => {
+  const dir = tempDir();
+  seedLedger(dir, ["s1"]);
+  const harness = makeHarness();
+  apply(harness.ctx, config(dir));
+  handler(harness, "session/event")(session("chat"), { type: "turn/end", data: { reason: { kind: "completed" } } });
+  await tick();
+  assert.equal(harness.spawns.length, 0);
 });
 
-test("ignores sessions outside the title prefix", async () => {
-  const { ctx, handlers, created } = makeCtx();
-  apply(ctx, config());
-  handler(handlers)({ id: "session-chat", title: "a normal chat" }, {
-    type: "turn/end",
-    data: { reason: { kind: "completed" } },
-  });
-  await wait(50);
-  assert.equal(created.length, 0);
+test("does not spawn after a user abort by default", async () => {
+  const dir = tempDir();
+  seedLedger(dir, ["s1"]);
+  const harness = makeHarness();
+  apply(harness.ctx, config(dir));
+  handler(harness, "session/event")(session("s1"), { type: "turn/end", data: { reason: { kind: "aborted" } } });
+  await tick();
+  assert.equal(harness.spawns.length, 0);
 });
 
-test("respects maxConcurrent", async () => {
-  const { ctx, handlers, created, agents } = makeCtx();
-  agents.push({
-    id: "session-running",
-    session: { id: "session-running", title: "round · 0" },
-    status: "running",
-    followup() {},
+test("respects maxConcurrent while another managed round is running", async () => {
+  const dir = tempDir();
+  seedLedger(dir, ["s1", "s2"]);
+  const harness = makeHarness();
+  apply(harness.ctx, config(dir));
+  handler(harness, "session/event")(session("s2"), { type: "turn/start", data: { turn: 1 } });
+  handler(harness, "session/event")(session("s1"), { type: "turn/end", data: { reason: { kind: "completed" } } });
+  await tick();
+  assert.equal(harness.spawns.length, 0);
+});
+
+test("autoStart spawns one round when nothing is running", async () => {
+  const dir = tempDir();
+  const harness = makeHarness();
+  apply(harness.ctx, config(dir, { autoStart: true }));
+  await tick();
+  assert.equal(harness.spawns.length, 1);
+});
+
+test("serves status with config, rounds and sessions", async () => {
+  const dir = tempDir();
+  seedLedger(dir, ["s1"]);
+  const harness = makeHarness();
+  apply(harness.ctx, config(dir));
+  const route = harness.routes.find((entry) => entry.path === "/round-driver/api/status");
+  assert.ok(route);
+  let body = "";
+  route.handler({ method: "GET" }, { writeHead() {}, end(chunk) { body = chunk; } });
+  const json = JSON.parse(body);
+  assert.equal(json.enabled, true);
+  assert.equal(json.rounds, 1);
+  assert.equal(json.config.titlePrefix, "round");
+  assert.deepEqual(json.sessions.map((entry) => entry.id), ["s1"]);
+});
+
+test("saves config overrides to the plugin config file", async () => {
+  const dir = tempDir();
+  const harness = makeHarness();
+  apply(harness.ctx, config(dir));
+  const route = harness.routes.find((entry) => entry.path === "/round-driver/api/config");
+  assert.ok(route);
+  const listeners = {};
+  const req = {
+    method: "POST",
+    on(event, fn) { listeners[event] = fn; },
+    destroy() {},
+  };
+  let body = "";
+  const res = { writeHead() {}, end(chunk) { body = chunk; } };
+  const done = route.handler(req, res);
+  listeners.data(Buffer.from(JSON.stringify({ enabled: false, titlePrefix: "x", maxConcurrent: 2 })));
+  listeners.end();
+  await done;
+  const json = JSON.parse(body);
+  assert.equal(json.ok, true);
+  assert.equal(json.config.enabled, false);
+  assert.equal(json.config.titlePrefix, "x");
+  const stored = JSON.parse(readFileSync(join(dir, "round-driver.config.json"), "utf8"));
+  assert.equal(stored.enabled, false);
+  assert.equal(stored.maxConcurrent, 2);
+  assert.ok(existsSync(join(dir, "round-driver.config.json")));
+});
+
+test("client registers the sidebar page and the row config", async () => {
+  const registered = [];
+  globalThis.window = { __ModuleLoader__: { load: (spec) => { globalThis.__spec = spec; } } };
+  await import("../client.js");
+  const exports = globalThis.__spec.factory(() => ({}));
+  assert.deepEqual(Object.keys(exports), ["inject", "apply"]);
+  exports.apply({
+    slots: {
+      inject: (name, callback) => callback(),
+      register: (options) => { registered.push(options); return () => {}; },
+    },
   });
-  apply(ctx, config());
-  handler(handlers)({ id: "session-b", title: "round · 2" }, {
-    type: "turn/end",
-    data: { reason: { kind: "completed" } },
-  });
-  await wait(50);
-  assert.equal(created.length, 0);
+  const names = registered.map((entry) => entry.name);
+  assert.ok(names.includes("plugins.row.config"));
+  assert.ok(names.includes("sidebar.panellist"));
+  assert.ok(names.includes("main"));
 });
