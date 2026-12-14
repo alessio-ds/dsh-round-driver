@@ -4,160 +4,232 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const h = React.createElement;
 
-    const PAGE_ID = 'round-driver';
-    // The page runs in the browser, so 127.0.0.1 is the browser's own machine.
-    // Use the hostname the GUI was opened with (e.g. a tailscale name) instead.
-    const DASHBOARD_HOST =
-      (typeof window !== 'undefined' && window.location && window.location.hostname) || '127.0.0.1';
-    const DASHBOARD_URL = `http://${DASHBOARD_HOST}:8090/api/round-driver`;
-
-    const ROW_KEY = 'dsh-round-driver#include:round-driver';
+    const ROW_ID = 'include:round-driver';
+    const API = '/round-driver/api/status';
+    const PANEL_ID = 'round-driver';
+    const LOCALE = {
+      zh: { panel: '轮次驱动', title: '轮次驱动', status: '状态', stats: '统计', config: '配置', refresh: '刷新', save: '保存', start: '启动', pause: '暂停', active: '当前轮次', inactive: '空闲', next: '下一轮', rounds: '已生成轮次', tokens: '累计 token', tokps: '平均 tok/s', last: '上次生成', enabled: '驱动已启用', disabled: '驱动已暂停', loading: '加载中…', unavailable: '配置不可用（请在 Plugins 页编辑）', saved: '已保存', failed: '保存失败', note: '编辑后点保存；启动/暂停立即生效。' },
+      en: { panel: 'Round driver', title: 'Round driver', status: 'Status', stats: 'Stats', config: 'Configuration', refresh: 'Refresh', save: 'Save', start: 'Start', pause: 'Pause', active: 'Active round', inactive: 'Idle', next: 'Next round', rounds: 'Rounds spawned', tokens: 'Total tokens', tokps: 'Avg tok/s', last: 'Last spawn', enabled: 'Driver enabled', disabled: 'Driver paused', loading: 'Loading…', unavailable: 'Configuration unavailable (edit on the Plugins page)', saved: 'Saved', failed: 'Save failed', note: 'Edit and press Save; Start/Pause applies immediately.' },
+    };
+    const t = (key) => (LOCALE.en[key] ?? key);
 
     const FIELDS = [
-      { path: 'enabled', label: 'enabled (drive rounds)', type: 'boolean' },
-      { path: 'autoStart', label: 'autoStart (start a round on load)', type: 'boolean' },
-      { path: 'titlePrefix', label: 'titlePrefix (managed sessions)', type: 'text' },
-      { path: 'promptFile', label: 'promptFile (round prompt)', type: 'text' },
-      { path: 'prompt', label: 'prompt (fallback when promptFile is empty)', type: 'text' },
-      { path: 'cwd', label: 'cwd (working directory)', type: 'text' },
-      { path: 'agentPreset', label: 'agentPreset', type: 'text' },
-      { path: 'maxConcurrent', label: 'maxConcurrent', type: 'number' },
-      { path: 'spawnDelaySeconds', label: 'spawnDelaySeconds', type: 'number' },
-      { path: 'spawnOnAbort', label: 'spawnOnAbort', type: 'boolean' },
-      { path: 'ledgerPath', label: 'ledgerPath', type: 'text' },
+      ['enabled', 'boolean', 'enabled'],
+      ['autoStart', 'boolean', 'autoStart'],
+      ['titlePrefix', 'string', 'titlePrefix'],
+      ['promptFile', 'string', 'promptFile'],
+      ['prompt', 'text', 'prompt'],
+      ['cwd', 'string', 'cwd'],
+      ['agentPreset', 'string', 'agentPreset'],
+      ['maxConcurrent', 'number', 'maxConcurrent'],
+      ['spawnDelaySeconds', 'number', 'spawnDelaySeconds'],
+      ['spawnOnAbort', 'boolean', 'spawnOnAbort'],
+      ['ledgerPath', 'string', 'ledgerPath'],
     ];
 
-    function readValue(value, path) {
-      let cursor = value;
-      for (const part of path.split('.')) {
-        if (cursor === null || typeof cursor !== 'object') return undefined;
-        cursor = cursor[part];
-      }
-      return cursor;
+    const S = {
+      card: { border: '1px solid var(--dsh-border, #d8dce3)', borderRadius: 10, padding: '14px 16px', marginBottom: 14, background: 'var(--dsh-surface, transparent)' },
+      h: { margin: '0 0 10px', fontSize: 15, fontWeight: 600 },
+      row: { display: 'flex', justifyContent: 'space-between', gap: 12, padding: '4px 0', fontSize: 13 },
+      muted: { opacity: 0.7 },
+      input: { width: '100%', boxSizing: 'border-box', padding: '6px 8px', border: '1px solid var(--dsh-border, #c9ced6)', borderRadius: 6, background: 'transparent', color: 'inherit', font: 'inherit' },
+      label: { display: 'block', fontSize: 12, opacity: 0.8, marginBottom: 4 },
+      field: { marginBottom: 10 },
+      btn: { padding: '6px 14px', border: '1px solid var(--dsh-border, #c9ced6)', borderRadius: 6, background: 'transparent', color: 'inherit', cursor: 'pointer', font: 'inherit', marginRight: 8 },
+      ok: { color: '#1a7f37' },
+      err: { color: '#cf222e' },
+      grid: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 },
+    };
+
+    function Field({ field, value, onChange, disabled }) {
+      const [name, kind] = field;
+      const common = { style: S.input, disabled, value: value ?? '', onChange: (e) => onChange(name, e.target.value) };
+      return h('div', { style: S.field },
+        h('label', { style: S.label }, name),
+        kind === 'boolean'
+          ? h('input', { type: 'checkbox', checked: Boolean(value), disabled, onChange: (e) => onChange(name, e.target.checked) })
+          : kind === 'number'
+            ? h('input', { ...common, type: 'number', onChange: (e) => onChange(name, e.target.value === '' ? '' : Number(e.target.value)) })
+            : kind === 'text'
+              ? h('textarea', { ...common, rows: 4 })
+              : h('input', { ...common, type: 'text' }),
+      );
+    }
+
+    function Fields({ values, onChange, disabled }) {
+      return h('div', null, FIELDS.map((field) => h(Field, { key: field[0], field, value: values?.[field[0]], onChange, disabled })));
+    }
+
+    function useConfigForm() {
+      const [snapshot, setSnapshot] = React.useState(null);
+      const [draft, setDraft] = React.useState(null);
+      const [revision, setRevision] = React.useState(undefined);
+      const controllerRef = React.useRef(null);
+      const load = React.useCallback(() => {
+        try {
+          const forms = configFormsRef;
+          const controller = forms?.get ? forms.get(ROW_ID) : undefined;
+          controllerRef.current = controller;
+          const next = controller?.getSnapshot?.();
+          setSnapshot(next ?? null);
+          setDraft(next?.value ? { ...next.value } : null);
+          setRevision(next?.revision);
+        } catch {
+          setSnapshot(null);
+          setDraft(null);
+        }
+      }, []);
+      React.useEffect(() => { load(); }, [load]);
+      const mutate = React.useCallback(async (ops) => {
+        const controller = controllerRef.current;
+        if (!controller?.mutate) return false;
+        const ok = await controller.mutate(ops, revision);
+        load();
+        return ok;
+      }, [revision, load]);
+      return { snapshot, draft, setDraft, mutate, reload: load };
+    }
+
+    function StatusCard() {
+      const [data, setData] = React.useState(null);
+      const [error, setError] = React.useState('');
+      const load = React.useCallback(async () => {
+        try {
+          const res = await fetch(API, { cache: 'no-store' });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          setData(await res.json());
+          setError('');
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e));
+        }
+      }, []);
+      React.useEffect(() => { load(); const id = setInterval(load, 15000); return () => clearInterval(id); }, [load]);
+      const fmt = (ms) => (ms ? new Date(ms).toLocaleString() : '—');
+      return h('div', { style: S.card },
+        h('div', { style: S.h }, t('status')),
+        error ? h('div', { style: S.err }, `Status unavailable: ${error}`) : null,
+        !data ? h('div', { style: S.muted }, t('loading')) : h('div', null,
+          h('div', { style: S.row }, h('span', null, data.enabled ? t('enabled') : t('disabled')), h('span', { style: data.enabled ? S.ok : S.muted }, data.enabled ? 'on' : 'off')),
+          h('div', { style: S.row }, h('span', null, t('active')), h('span', null, data.active ? `yes (${data.activeSession ?? ''})` : t('inactive'))),
+          h('div', { style: S.row }, h('span', null, t('next')), h('span', null, data.nextRound ?? '—')),
+          h('div', { style: S.row }, h('span', null, t('rounds')), h('span', null, String(data.rounds ?? 0))),
+          h('div', { style: S.row }, h('span', null, t('last')), h('span', null, fmt(data.lastSpawnAt))),
+        ),
+      );
+    }
+
+    function StatsCard({ status }) {
+      return h('div', { style: S.card },
+        h('div', { style: S.h }, t('stats')),
+        h('div', { style: S.row }, h('span', null, t('tokens')), h('span', null, String(status?.tokens ?? 0))),
+        h('div', { style: S.row }, h('span', null, t('tokps')), h('span', null, String(status?.tokPerSec ?? 0))),
+      );
+    }
+
+    function ConfigCard({ form }) {
+      const [note, setNote] = React.useState('');
+      const [busy, setBusy] = React.useState(false);
+      const disabled = !form.draft || busy || form.snapshot?.status !== 'ready';
+      const setField = (name, value) => form.setDraft((prev) => ({ ...(prev ?? {}), [name]: value }));
+      const save = async () => {
+        if (!form.draft) return;
+        setBusy(true);
+        try {
+          const ops = Object.keys(form.draft).filter((k) => JSON.stringify(form.draft[k]) !== JSON.stringify(form.snapshot?.value?.[k])).map((k) => ({ op: 'set', path: [k], value: form.draft[k] }));
+          const ok = ops.length === 0 ? true : await form.mutate(ops);
+          setNote(ok ? t('saved') : t('failed'));
+        } finally { setBusy(false); }
+      };
+      const toggle = async () => {
+        if (!form.draft) return;
+        setBusy(true);
+        try {
+          const ok = await form.mutate([{ op: 'set', path: ['enabled'], value: !form.draft.enabled }]);
+          setNote(ok ? t('saved') : t('failed'));
+        } finally { setBusy(false); }
+      };
+      return h('div', { style: S.card },
+        h('div', { style: S.h }, t('config')),
+        h('div', { style: { ...S.muted, marginBottom: 8, fontSize: 12 } }, t('note')),
+        form.snapshot?.status === 'unavailable'
+          ? h('div', { style: S.muted }, t('unavailable'))
+          : form.draft
+            ? h(Fields, { values: form.draft, onChange: setField, disabled })
+            : h('div', { style: S.muted }, t('loading')),
+        h('div', { style: { marginTop: 10 } },
+          h('button', { style: S.btn, disabled, onClick: save }, t('save')),
+          h('button', { style: S.btn, disabled, onClick: toggle }, form.draft?.enabled ? t('pause') : t('start')),
+          note ? h('span', { style: { fontSize: 12, opacity: 0.8 } }, note) : null,
+        ),
+      );
+    }
+
+    function Page() {
+      const form = useConfigForm();
+      const [status, setStatus] = React.useState(null);
+      React.useEffect(() => {
+        let alive = true;
+        const load = async () => {
+          try {
+            const res = await fetch(API, { cache: 'no-store' });
+            if (res.ok && alive) setStatus(await res.json());
+          } catch { /* ignore */ }
+        };
+        load();
+        const id = setInterval(load, 15000);
+        return () => { alive = false; clearInterval(id); };
+      }, []);
+      return h('div', { style: { padding: '16px 20px', maxWidth: 760 } },
+        h('h2', { style: { margin: '0 0 12px', fontSize: 18 } }, t('title')),
+        h(StatusCard),
+        h(StatsCard, { status }),
+        h(ConfigCard, { form }),
+      );
     }
 
     function RowConfig(props) {
-      const form = props.form;
-      const [draft, setDraft] = React.useState({});
-      const [busy, setBusy] = React.useState(false);
+      const { form } = props;
+      const [draft, setDraft] = React.useState(form?.state?.value ? { ...form.state.value } : null);
       const [note, setNote] = React.useState('');
-
-      React.useEffect(() => {
-        const value = form && form.state && form.state.value;
-        if (!value) return;
-        const next = {};
-        for (const field of FIELDS) next[field.path] = readValue(value, field.path);
-        setDraft(next);
-      }, [form]);
-
-      if (!form) return h('div', { style: { opacity: 0.7, fontSize: 13 } }, 'No config form available.');
-      const state = form.state || {};
-      if (state.status === 'unavailable') return h('div', { style: { opacity: 0.7, fontSize: 13 } }, 'Config is not writable from this profile.');
-      if (!state.value) return h('div', { style: { opacity: 0.7, fontSize: 13 } }, 'Loading…');
-
-      const set = (path, value) => setDraft((old) => ({ ...old, [path]: value }));
-
+      React.useEffect(() => { setDraft(form?.state?.value ? { ...form.state.value } : null); }, [form]);
+      if (!form) return h('div', { style: S.muted }, t('loading'));
+      const disabled = !draft || form.state?.status !== 'ready';
+      const setField = (name, value) => setDraft((prev) => ({ ...(prev ?? {}), [name]: value }));
       const save = async () => {
-        setBusy(true);
-        setNote('');
-        const ops = FIELDS.map((field) => ({ op: 'set', path: field.path.split('.'), value: draft[field.path] }));
-        const ok = await form.mutate(ops, state.revision);
-        setBusy(false);
-        setNote(ok ? 'Saved.' : 'Save failed — reload and retry.');
+        const ops = Object.keys(draft).filter((k) => JSON.stringify(draft[k]) !== JSON.stringify(form.state?.value?.[k])).map((k) => ({ op: 'set', path: [k], value: draft[k] }));
+        const ok = ops.length === 0 ? true : await form.mutate(ops);
+        setNote(ok ? t('saved') : t('failed'));
       };
-
-      return h('div', { style: { marginTop: 12 } }, [
-        h('div', { key: 'h', style: { fontWeight: 600, marginBottom: 8 } }, 'Round driver'),
-        h('div', { key: 'b', style: { display: 'flex', gap: 8, marginBottom: 12 } }, [
-          h('button', {
-            key: 'toggle',
-            disabled: busy,
-            onClick: () => { const next = !draft.enabled; set('enabled', next); form.mutate([{ op: 'set', path: ['enabled'], value: next }], state.revision).then((ok) => setNote(ok ? (next ? 'Driver running.' : 'Driver paused.') : 'Toggle failed.')); },
-            style: { padding: '6px 12px', borderRadius: 6, cursor: 'pointer' },
-          }, draft.enabled ? 'Pause driver' : 'Start driver'),
-          h('button', { key: 'save', disabled: busy, onClick: save, style: { padding: '6px 12px', borderRadius: 6, cursor: 'pointer' } }, 'Save changes'),
-          h('span', { key: 'note', style: { opacity: 0.7, fontSize: 12 } }, note),
-        ]),
-        ...FIELDS.map((field) => h('div', { key: field.path, style: { marginBottom: 8 } }, [
-          h('label', { key: 'l', style: { display: 'block', fontSize: 12, opacity: 0.8 } }, field.label),
-          field.type === 'boolean'
-            ? h('input', { key: 'i', type: 'checkbox', checked: Boolean(draft[field.path]), disabled: busy, onChange: (e) => set(field.path, e.target.checked) })
-            : h('input', {
-                key: 'i',
-                type: field.type === 'number' ? 'number' : 'text',
-                value: draft[field.path] === undefined || draft[field.path] === null ? '' : String(draft[field.path]),
-                disabled: busy,
-                onChange: (e) => set(field.path, field.type === 'number' ? Number(e.target.value) : e.target.value),
-                style: { width: '100%', boxSizing: 'border-box', padding: '4px 6px', borderRadius: 4 },
-              }),
-        ])),
-      ]);
+      return h('div', { style: { padding: '10px 0' } },
+        h(Fields, { values: draft, onChange: setField, disabled }),
+        h('button', { style: S.btn, disabled, onClick: save }, t('save')),
+        note ? h('span', { style: { fontSize: 12, opacity: 0.8 } }, note) : null,
+      );
     }
 
-    function DriverPage() {
-      const [data, setData] = React.useState(null);
-      const [error, setError] = React.useState('');
-      const load = React.useCallback(() => {
-        fetch(DASHBOARD_URL)
-          .then((response) => (response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`))))
-          .then((payload) => { setData(payload); setError(''); })
-          .catch((failure) => setError(String(failure)));
-      }, []);
-      React.useEffect(() => {
-        load();
-        const timer = setInterval(load, 15000);
-        return () => clearInterval(timer);
-      }, [load]);
-
-      const row = (label, value) => h('div', { key: label, style: { display: 'flex', justifyContent: 'space-between', padding: '4px 0', borderBottom: '1px solid rgba(127,127,127,0.2)' } }, [
-        h('span', { key: 'l', style: { opacity: 0.8 } }, label),
-        h('span', { key: 'v', style: { fontFamily: 'monospace' } }, String(value)),
-      ]);
-
-      return h('div', { style: { padding: 16, maxWidth: 720 } }, [
-        h('div', { key: 'h', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 } }, [
-          h('h2', { key: 't', style: { margin: 0 } }, 'Round driver'),
-          h('button', { key: 'r', onClick: load, style: { padding: '4px 10px', borderRadius: 6, cursor: 'pointer' } }, 'Refresh'),
-        ]),
-        error ? h('div', { key: 'e', style: { color: '#c33', marginBottom: 8 } }, `Dashboard unreachable: ${error}`) : null,
-        data
-          ? h('div', { key: 'd' }, [
-              row('rounds spawned', data.count ?? 0),
-              row('last spawn', data.last ? `${data.last.sessionId} at ${new Date(data.last.at).toLocaleString()}` : 'none'),
-              row('active round', data.active ? `yes (${data.active_session})` : 'no'),
-              row('next round', data.active ? 'about 60 s after the active round ends' : 'when a managed round ends'),
-              row('miners running', data.miners ?? 0),
-              row('access rows', data.access ?? 0),
-              h('div', { key: 'n', style: { marginTop: 12, fontSize: 12, opacity: 0.7 } }, 'Config: Plugins page → round-driver row.'),
-            ])
-          : h('div', { key: 'l', style: { opacity: 0.7 } }, 'Loading…'),
-      ]);
-    }
-
-    function Icon() {
-      return h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'currentColor' },
-        h('path', { d: 'M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm0 2a5 5 0 1 1 0 10A5 5 0 0 1 8 3zm0 2.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z' }));
-    }
+    let configFormsRef = null;
 
     return {
       inject: ['slots'],
       apply(ctx) {
-        ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
-          name: 'plugins.row.config',
-          key: ROW_KEY,
-          order: 10,
-        }, RowConfig));
+        try { configFormsRef = ctx.get('configForms') ?? ctx.configForms ?? null; } catch { configFormsRef = null; }
+        const icon = () => h('span', { style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 20, height: 20, fontSize: 14 } }, '⟳');
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist',
-          id: PAGE_ID,
+          id: PANEL_ID,
           order: 30,
-          label: () => 'Round driver',
-        }, Icon));
+          locale: 'round-driver',
+          label: () => t('panel'),
+        }, icon));
         ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main',
-          key: PAGE_ID,
-          order: 30,
-        }, DriverPage));
+          key: PANEL_ID,
+        }, Page));
+        ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
+          name: 'plugins.row.config',
+          key: 'dsh-round-driver#include:round-driver',
+          order: 10,
+        }, RowConfig));
       },
     };
   },

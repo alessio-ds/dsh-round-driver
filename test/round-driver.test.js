@@ -19,6 +19,10 @@ function makeHarness() {
     effect(callback) {
       return callback() ?? (() => {});
     },
+    inject(names, callback) {
+      return callback();
+    },
+    webServer: { register: () => () => {} },
     get(name) {
       if (name === "agents") {
         return { get: (id) => agents.find((agent) => agent.id === id), list: () => agents };
@@ -126,6 +130,27 @@ test("respects maxConcurrent", async () => {
   harness.handlers.get("session/event")(session, { type: "turn/end", data: { reason: { kind: "completed" } } });
   await tick();
   assert.equal(harness.spawns.length, 0);
+});
+
+test("serves a status route for the client page", async () => {
+  const harness = makeHarness();
+  const routes = [];
+  harness.ctx.webServer = { register: (route) => { routes.push(route); return () => {}; } };
+  apply(harness.ctx, config(ledgerPath()));
+  assert.equal(routes.length, 1);
+  assert.equal(routes[0].path, "/round-driver/api/status");
+  let body = "";
+  const res = {
+    writeHead() {},
+    end(chunk) { body = chunk; },
+  };
+  routes[0].handler({ method: "GET" }, res);
+  const json = JSON.parse(body);
+  assert.equal(json.enabled, true);
+  assert.equal(json.active, false);
+  assert.equal(json.rounds, 0);
+  assert.equal(typeof json.tokens, "number");
+  assert.equal(typeof json.tokPerSec, "number");
 });
 
 test("client registers a config form and a sidebar page", async () => {

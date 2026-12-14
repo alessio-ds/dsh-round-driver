@@ -1,124 +1,122 @@
-/**
- * dsh-round-driver — event-driven round chaining for DeepSeek Harness.
- *
- * Watches the Host's session events. When a managed round (a session whose
- * title starts with `titlePrefix`) finishes a turn with no background jobs
- * still pending, it spawns a fresh session with the configured prompt and
- * closes the old one. A round keeps running across several turns while its
- * background jobs are alive; the driver only chains at the real end.
- *
- * Configuration lives in the profile patch (`cordis.patch.yml`), or in the
- * Plugins page of the Web UI, which renders this plugin's `Config` schema.
- */
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { homedir } from "node:os";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import z from "@deepseek-ai/schemastery";
 
-const name = "round-driver";
-const inject = ["agents", "sessions", "sessionController", "sessionTitle"];
+/** Stable Cordis plugin name. */
+export const name = "round-driver";
 
-const Config = z.object({
-  enabled: z
-    .boolean()
-    .default(true)
-    .description("Master switch. Off pauses the driver; no round is spawned until it is on again."),
-  autoStart: z
-    .boolean()
-    .default(true)
-    .description("Spawn one round when the plugin activates and no managed round is live."),
-  titlePrefix: z
-    .string()
-    .default("round")
-    .description("Only sessions whose title starts with this prefix are managed; every spawned session is named with it."),
-  prompt: z
-    .string()
-    .default("")
-    .description("Inline first message for a spawned session (used when promptFile is empty)."),
-  promptFile: z
-    .string()
-    .default("")
-    .description("File read at spawn time; its content becomes the first message. Empty means use prompt."),
-  cwd: z
-    .string()
-    .default("")
-    .description("Working directory for spawned sessions; empty uses the Host default workspace."),
-  agentPreset: z
-    .string()
-    .default("")
-    .description("Agent preset for spawned sessions; empty uses the Host default."),
-  maxConcurrent: z
-    .number()
-    .step(1)
-    .min(1)
-    .max(8)
-    .default(1)
-    .description("Maximum managed rounds allowed to run at once."),
-  spawnDelaySeconds: z
-    .number()
-    .step(1)
-    .min(0)
-    .max(600)
-    .default(60)
-    .description("Seconds to wait after a round ends before spawning its successor."),
-  spawnOnAbort: z
-    .boolean()
-    .default(false)
-    .description("Spawn a successor even when the round was stopped by the user."),
-  ledgerPath: z
-    .string()
-    .default("")
-    .description("JSONL spawn ledger; empty means <cwd>/.round-driver.jsonl, else ~/.dsh/round-driver.jsonl."),
+/** Services required before the plugin can drive rounds. */
+export const inject = ["agents", "sessions", "sessionController", "sessionTitle"];
+
+/**
+ * Plugin configuration. Every field is generic: nothing in this plugin knows
+ * what the rounds are for. `promptFile`/`prompt` supplies the first message of
+ * a spawned session, and `titlePrefix` decides which sessions are managed.
+ */
+export const Config = z.object({
+  enabled: z.boolean().default(true).description("Drive rounds; false pauses spawning."),
+  autoStart: z.boolean().default(true).description("Start one round when the plugin loads and no managed round is running."),
+  titlePrefix: z.string().default("round").description("Only sessions whose title starts with this prefix are managed; the driver titles every session it creates with it."),
+  prompt: z.string().default("").description("Inline first message for a spawned session (used when promptFile is empty)."),
+  promptFile: z.string().default("").description("File read at spawn time; its content becomes the first message."),
+  cwd: z.string().default("").description("Working directory for spawned sessions (empty = Host default workspace)."),
+  agentPreset: z.string().default("").description("Agent preset for spawned sessions (empty = Host default)."),
+  maxConcurrent: z.number().step(1).min(1).max(8).default(1).description("Maximum managed sessions allowed to run at once."),
+  spawnDelaySeconds: z.number().step(1).min(0).max(600).default(60).description("Delay before spawning a successor after a round ends."),
+  spawnOnAbort: z.boolean().default(false).description("Spawn a successor even when the user stopped the round."),
+  ledgerPath: z.string().default("").description("JSONL spawn ledger; empty = <cwd>/.round-driver.jsonl or ~/.dsh/round-driver.jsonl."),
 });
 
-function ledgerPath(config) {
-  if (config.ledgerPath) return config.ledgerPath;
-  if (config.cwd) return join(config.cwd, ".round-driver.jsonl");
-  return join(homedir(), ".dsh", "round-driver.jsonl");
+function pad(value) {
+  return String(value).padStart(2, "0");
 }
 
-function titleOf(session, titleService) {
-  try {
-    const events = typeof session.snapshotEvents === "function" ? session.snapshotEvents() : [];
-    let title;
-    for (const event of events) {
-      if (event && event.type === "session/title" && event.data && typeof event.data.title === "string") {
-        title = event.data.title;
-      }
-    }
-    if (typeof title === "string") return title;
-  } catch {
-    /* fall through to the title service */
+function formatLocal(date) {
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function resolveLedgerPath(config) {
+  if (config.ledgerPath) return resolve(config.ledgerPath);
+  if (config.cwd) return resolve(config.cwd, ".round-driver.jsonl");
+  const home = process.env.HOME ?? process.env.USERPROFILE ?? ".";
+  return resolve(home, ".dsh", "round-driver.jsonl");
+}
+
+function foldTitle(events) {
+  let title;
+  for (const event of events) {
+    if (event?.type === "session/title" && typeof event.data?.title === "string") title = event.data.title;
   }
-  try {
-    return titleService()?.get(session);
-  } catch {
-    return undefined;
-  }
+  return title;
 }
 
 function apply(ctx, config) {
   const logger = ctx.logger;
-  const titleService = () => ctx.sessionTitle ?? ctx.get("sessionTitle");
-  const agentsService = () => ctx.agents ?? ctx.get("agents");
-  const jobsBySession = new Map();
+  const ledger = resolveLedgerPath(config);
+  const stats = {
+    rounds: 0,
+    lastSpawnAt: null,
+    lastSpawnSession: null,
+    tokens: 0,
+    outputTokens: 0,
+    activeMs: 0,
+    turns: new Map(),
+  };
+  const pendingJobs = new Map();
   let timer = null;
   let pending = false;
   let disposed = false;
 
-  function jobsOf(sessionId) {
-    let jobs = jobsBySession.get(sessionId);
-    if (!jobs) {
-      jobs = new Set();
-      jobsBySession.set(sessionId, jobs);
+  function readLedger() {
+    const entries = [];
+    try {
+      if (!existsSync(ledger)) return entries;
+      for (const line of readFileSync(ledger, "utf8").splitlines()) {
+        if (!line.trim()) continue;
+        try {
+          entries.push(JSON.parse(line));
+        } catch {
+          continue;
+        }
+      }
+    } catch (error) {
+      logger.warn(`round-driver: ledger read failed: ${String(error)}`);
     }
-    return jobs;
+    return entries;
+  }
+
+  const initial = readLedger();
+  stats.rounds = initial.length;
+  if (initial.length > 0) {
+    const last = initial[initial.length - 1];
+    stats.lastSpawnAt = last.at ?? null;
+    stats.lastSpawnSession = last.sessionId ?? null;
+  }
+
+  function appendLedger(entry) {
+    try {
+      mkdirSync(dirname(ledger), { recursive: true });
+      appendFileSync(ledger, `${JSON.stringify(entry)}\n`);
+    } catch (error) {
+      logger.warn(`round-driver: ledger write failed: ${String(error)}`);
+    }
+  }
+
+  const titleService = () => ctx.get("sessionTitle");
+  const agentsService = () => ctx.get("agents");
+
+  function titleOf(session) {
+    try {
+      return titleService()?.get(session) ?? foldTitle(session.snapshotEvents());
+    } catch {
+      return undefined;
+    }
   }
 
   function isManaged(session) {
-    const title = titleOf(session, titleService);
+    const title = titleOf(session);
     return typeof title === "string" && title.startsWith(config.titlePrefix);
   }
 
@@ -132,30 +130,19 @@ function apply(ctx, config) {
     return managedLive().filter((agent) => agent.status === "running");
   }
 
-  function lastLedgerEntry() {
+  function hasPendingJobs(session) {
+    if ((pendingJobs.get(session.id)?.size ?? 0) > 0) return true;
     try {
-      const lines = readFileSync(ledgerPath(config), "utf8").trim().split("\n");
-      const last = lines[lines.length - 1];
-      return last ? JSON.parse(last) : undefined;
+      const jobs = ctx.sessions?.jobs?.(session) ?? [];
+      return jobs.some((job) => job.status === "running" || job.status === "pending");
     } catch {
-      return undefined;
+      return false;
     }
   }
 
-  function appendLedger(entry) {
-    try {
-      const path = ledgerPath(config);
-      mkdirSync(dirname(path), { recursive: true });
-      appendFileSync(path, JSON.stringify(entry) + "\n");
-    } catch (error) {
-      logger.warn(`round-driver: ledger write failed: ${String(error)}`);
-    }
-  }
-
-  function stamp() {
-    const now = new Date();
-    const pad = (value) => String(value).padStart(2, "0");
-    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  function readPrompt() {
+    if (config.promptFile) return readFileSync(config.promptFile, "utf8");
+    return config.prompt;
   }
 
   async function spawn(parent) {
@@ -163,18 +150,17 @@ function apply(ctx, config) {
     pending = true;
     try {
       const sessionId = `session-${randomUUID()}`;
-      const controller = ctx.sessionController ?? ctx.get("sessionController");
-      if (!controller) throw new Error("sessionController is unavailable");
+      const controller = ctx.get("sessionController");
       await controller.create({
         sessionId,
         ...(config.cwd ? { cwd: config.cwd } : {}),
         ...(config.agentPreset ? { agentPreset: config.agentPreset } : {}),
       });
       const resolved = await controller.resolveAgent(sessionId);
-      if (resolved && resolved.error) throw resolved.error;
+      if (resolved && "error" in resolved) throw resolved.error;
       const agent = resolved?.agent ?? agentsService()?.get(sessionId);
       if (!agent) throw new Error(`agent ${sessionId} is not resolvable`);
-      const title = `${config.titlePrefix} · ${stamp()}`;
+      const title = `${config.titlePrefix} · ${formatLocal(new Date())}`;
       try {
         titleService()?.rename(agent.session, title);
       } catch (error) {
@@ -189,10 +175,17 @@ function apply(ctx, config) {
           logger.warn(`round-driver: workspace attach failed: ${String(error)}`);
         }
       }
-      const text = config.promptFile ? readFileSync(config.promptFile, "utf8") : config.prompt;
-      if (!text.trim()) throw new Error("empty prompt: set prompt or promptFile");
-      agent.followup(createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } }));
+      const text = readPrompt();
+      if (!text || !text.trim()) throw new Error("empty prompt (set prompt or promptFile)");
+      const message = createUserMessage({
+        content: [{ type: "text", text }],
+        source: { kind: "user" },
+      });
+      agent.followup(message);
       await ctx.sessions.flush(agent.session);
+      stats.rounds += 1;
+      stats.lastSpawnAt = Date.now();
+      stats.lastSpawnSession = sessionId;
       appendLedger({ sessionId, parent: parent ?? null, at: Date.now() });
       logger.info(`round-driver: spawned ${sessionId} (parent ${parent ?? "none"})`);
     } catch (error) {
@@ -204,58 +197,102 @@ function apply(ctx, config) {
 
   function scheduleSpawn(parent) {
     if (!config.enabled || disposed || timer !== null || pending) return;
-    timer = setTimeout(() => {
+    const delay = Math.max(0, config.spawnDelaySeconds) * 1000;
+    timer = setTimeout(async () => {
       timer = null;
       if (disposed || !config.enabled) return;
-      if (managedBusy().length >= config.maxConcurrent) {
-        logger.info("round-driver: a managed round is still busy; no spawn");
+      if (managedBusy().length >= config.maxConcurrent) return;
+      if (parent && hasPendingJobs({ id: parent })) {
+        logger.info(`round-driver: ${parent} still has running jobs, not spawning`);
         return;
       }
-      const last = lastLedgerEntry();
+      const last = readLedger().at(-1);
       if (last && last.sessionId !== parent) return;
-      void spawn(parent);
-    }, Math.max(0, config.spawnDelaySeconds) * 1000);
+      await spawn(parent);
+    }, delay);
   }
 
-  ctx.effect(() => {
-    const onEvent = (session, event) => {
-      if (disposed || !isManaged(session)) return;
-      const type = event && event.type;
-      const data = event && event.data;
-      if (type === "job/registered" && data && data.jobId) {
-        jobsOf(session.id).add(data.jobId);
-        return;
+  ctx.on("session/event", (session, event) => {
+    if (disposed || !isManaged(session)) return;
+    if (event.type === "job/registered") {
+      const jobs = pendingJobs.get(session.id) ?? new Set();
+      jobs.add(event.data?.jobId ?? "unknown");
+      pendingJobs.set(session.id, jobs);
+      return;
+    }
+    if (event.type === "job/settled") {
+      const jobs = pendingJobs.get(session.id);
+      jobs?.delete(event.data?.jobId ?? "unknown");
+      return;
+    }
+    if (event.type === "assistant/message") {
+      const usage = event.data?.usage;
+      if (usage) {
+        stats.tokens += usage.totalTokens ?? 0;
+        stats.outputTokens += usage.outputTokens ?? 0;
       }
-      if (type === "job/settled" && data && data.jobId) {
-        jobsOf(session.id).delete(data.jobId);
-        return;
-      }
-      if (type !== "turn/end") return;
-      const reason = (data && data.reason) || {};
-      if (reason.kind === "aborted" && !config.spawnOnAbort) {
-        logger.info(`round-driver: ${session.id} aborted; no successor`);
-        return;
-      }
-      const jobs = jobsOf(session.id);
-      if (jobs.size > 0) {
-        logger.info(`round-driver: ${session.id} still has ${jobs.size} pending job(s); no spawn yet`);
-        return;
-      }
-      scheduleSpawn(session.id);
-    };
-    ctx.on("session/event", onEvent);
-    return () => {
-      disposed = true;
-      if (timer !== null) clearTimeout(timer);
-      timer = null;
-    };
+      return;
+    }
+    if (event.type === "turn/start") {
+      stats.turns.set(session.id, Date.now());
+      return;
+    }
+    if (event.type !== "turn/end") return;
+    const started = stats.turns.get(session.id);
+    if (started !== undefined) {
+      stats.activeMs += Date.now() - started;
+      stats.turns.delete(session.id);
+    }
+    const reason = event.data?.reason ?? {};
+    if (reason.kind === "aborted" && !config.spawnOnAbort) {
+      logger.info(`round-driver: ${session.id} aborted, not spawning`);
+      return;
+    }
+    if (managedBusy().length >= config.maxConcurrent) return;
+    scheduleSpawn(session.id);
+  });
+
+  ctx.effect(() => () => {
+    disposed = true;
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
   }, "round-driver lifecycle");
 
+  // Status route for the client page: same-origin, no CORS, no dashboard.
+  if (typeof ctx.inject === "function") ctx.inject(["webServer"], () => {
+    const handler = (req, res) => {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        res.writeHead(405, { allow: "GET, HEAD" });
+        res.end();
+        return;
+      }
+      const busy = managedBusy();
+      const tokPerSec =
+        stats.activeMs > 0 ? Math.round((stats.outputTokens / stats.activeMs) * 1000 * 10) / 10 : 0;
+      const payload = {
+        enabled: config.enabled,
+        active: busy.length > 0,
+        activeSession: busy[0]?.session.id ?? null,
+        rounds: stats.rounds,
+        lastSpawnAt: stats.lastSpawnAt,
+        lastSpawnSession: stats.lastSpawnSession,
+        tokens: stats.tokens,
+        outputTokens: stats.outputTokens,
+        tokPerSec,
+        nextRound: busy.length > 0 ? "about 60 s after the active round ends" : "when a managed round ends",
+      };
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+      res.end(JSON.stringify(payload));
+    };
+    ctx.effect(
+      () => ctx.webServer.register({ kind: "exact", path: "/round-driver/api/status", handler }),
+      "round-driver: status route",
+    );
+  });
+
   if (config.enabled && config.autoStart) {
-    const last = lastLedgerEntry();
-    const fresh = !last || Date.now() - last.at > 60_000;
-    if (managedBusy().length === 0 && fresh) scheduleSpawn(last?.sessionId ?? null);
+    if (managedLive().length === 0) scheduleSpawn(stats.lastSpawnSession ?? null);
   }
 }
 
-export { Config, apply, inject, name };
+export { apply };
