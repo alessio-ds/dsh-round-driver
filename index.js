@@ -101,8 +101,8 @@ function titleOf(session, titleService) {
 
 function apply(ctx, config) {
   const logger = ctx.logger;
-  const titleService = () => ctx.get("sessionTitle");
-  const agentsService = () => ctx.get("agents");
+  const titleService = () => ctx.sessionTitle ?? ctx.get("sessionTitle");
+  const agentsService = () => ctx.agents ?? ctx.get("agents");
   const jobsBySession = new Map();
   let timer = null;
   let pending = false;
@@ -163,7 +163,7 @@ function apply(ctx, config) {
     pending = true;
     try {
       const sessionId = `session-${randomUUID()}`;
-      const controller = ctx.get("sessionController");
+      const controller = ctx.sessionController ?? ctx.get("sessionController");
       if (!controller) throw new Error("sessionController is unavailable");
       await controller.create({
         sessionId,
@@ -191,7 +191,7 @@ function apply(ctx, config) {
       }
       const text = config.promptFile ? readFileSync(config.promptFile, "utf8") : config.prompt;
       if (!text.trim()) throw new Error("empty prompt: set prompt or promptFile");
-      agent.followup(createUserMessage({ content: [{ type: "text", text }] }));
+      agent.followup(createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } }));
       await ctx.sessions.flush(agent.session);
       appendLedger({ sessionId, parent: parent ?? null, at: Date.now() });
       logger.info(`round-driver: spawned ${sessionId} (parent ${parent ?? "none"})`);
@@ -254,7 +254,7 @@ function apply(ctx, config) {
   if (config.enabled && config.autoStart) {
     const last = lastLedgerEntry();
     const fresh = !last || Date.now() - last.at > 60_000;
-    if (managedLive().length === 0 && fresh) scheduleSpawn(last?.sessionId ?? null);
+    if (managedBusy().length === 0 && fresh) scheduleSpawn(last?.sessionId ?? null);
   }
 }
 
