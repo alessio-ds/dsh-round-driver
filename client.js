@@ -170,6 +170,8 @@ window.__ModuleLoader__.load({
 
       const setGlobalField = (name, value) => setDraft((prev) => ({ ...prev, [name]: value }));
 
+      const addChain = () => setDraft((prev) => ({ ...prev, chains: [...prev.chains, { id: `chain${prev.chains.length + 1}`, enabled: true, titlePrefix: 'round', cwd: '', promptFile: '', prompt: '', agentPreset: '', maxConcurrent: 1, spawnDelaySeconds: 60, spawnOnAbort: false, ledgerPath: '' }] }));
+
       const disabled = !draft || busy;
       const enabled = draft?.enabled ?? status?.enabled ?? false;
 
@@ -209,6 +211,7 @@ window.__ModuleLoader__.load({
             CHAIN_FIELDS.map(([name, label, hint]) => h(Field, { key: name, name, label, hint, kind: name === 'spawnOnAbort' ? 'boolean' : (name === 'maxConcurrent' || name === 'spawnDelaySeconds') ? 'number' : (name === 'prompt' ? 'text' : 'string'), value: chain[name], onChange: (n, v) => setChainField(index, n, v), disabled })),
           ),
         ))),
+        h('div', { style: { marginTop: 8 } }, h('button', { style: S.btn, disabled, onClick: addChain }, '+ Add chain')),
 
         h('div', { style: S.card },
           h('div', { style: S.h }, T.config),
