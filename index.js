@@ -79,16 +79,33 @@ function readLedger(path) {
 }
 
 function sessionLogPath(sessionId) {
-  let dirs;
-  try {
-    dirs = readdirSync(SESSION_DIR);
-  } catch {
-    return null;
-  }
-  const dir = dirs.find((entry) => entry === sessionId || entry.endsWith(sessionId) || entry === `session-${sessionId}`);
-  if (!dir) return null;
-  const log = join(SESSION_DIR, dir, "session.v4.jsonl.zstd");
-  return existsSync(log) ? log : null;
+  const matches = [];
+  const walk = (dir, depth) => {
+    let entries;
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry);
+      let st;
+      try {
+        st = statSync(full);
+      } catch {
+        continue;
+      }
+      if (!st.isDirectory()) continue;
+      if (entry === sessionId || entry.endsWith(sessionId)) {
+        matches.push(full);
+        continue;
+      }
+      if (depth < 1) walk(full, depth + 1);
+    }
+  };
+  walk(SESSION_DIR, 0);
+  const log = matches.map((directory) => join(directory, "session.v4.jsonl.zstd")).find((path) => existsSync(path));
+  return log ?? null;
 }
 
 function readLog(logPath) {
