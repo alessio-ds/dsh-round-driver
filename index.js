@@ -356,13 +356,13 @@ function apply(ctx, loaderConfig) {
         usage.delete(session.id);
         const reason = event.data?.reason ?? {};
         if (reason.kind === "aborted" && !chain.spawnOnAbort) return;
-        if (managedActive(chain).length >= chain.maxConcurrent) return;
+        if (managedActive(chain).filter((id) => id !== session.id).length >= chain.maxConcurrent) return;
         scheduleSpawn(chain, session.id);
         return;
       }
       if (event.type === "assistant/message") usage.delete(session.id);
     });
-    ctx.on("agent/status", (agent, status) => {
+    ctx.on("agent/status", ({ agent, status }) => {
       if (!agent || disposed || status !== "idle") return;
       const chain = chainFor(agent.id);
       if (!chain || turnState.has(agent.id)) return;
