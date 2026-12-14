@@ -127,3 +127,22 @@ test("respects maxConcurrent", async () => {
   await tick();
   assert.equal(harness.spawns.length, 0);
 });
+
+test("client registers a config form and a sidebar page", async () => {
+  const registered = [];
+  globalThis.window = { __ModuleLoader__: { load: (spec) => { globalThis.__spec = spec; } } };
+  await import("../client.js");
+  const exports = globalThis.__spec.factory(() => ({}));
+  assert.deepEqual(Object.keys(exports), ["inject", "apply"]);
+  exports.apply({
+    slots: {
+      inject: (name, callback) => callback(),
+      register: (options) => { registered.push(options); return () => {}; },
+    },
+  });
+  const names = registered.map((entry) => entry.name);
+  assert.ok(names.includes("plugins.row.config"));
+  assert.ok(names.includes("sidebar.panellist"));
+  assert.ok(names.includes("main"));
+  assert.equal(registered.find((entry) => entry.name === "plugins.row.config").key, "dsh-round-driver#include:round-driver");
+});
