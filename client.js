@@ -98,7 +98,7 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
           name: 'plugins.row.config',
-          key: 'dsh-round-driver#round-driver',
+          key: 'dsh-round-driver#include:round-driver',
           order: 10,
         }, RowConfig));
       },
