@@ -33,6 +33,10 @@ window.__ModuleLoader__.load({
       failed: 'Save failed',
       note: 'Saved to the plugin config file; changes apply immediately.',
       minutes: 'min',
+      outagePause: 'LLM outage pause',
+      outagePaused: 'paused (LLM server unreachable)',
+      outageResume: 'Resume rounds',
+      outageDetail: 'Paused because a round failed with the LLM server unreachable (503 connect-refused). Tick "Keep spawning when the LLM server is down" below to resume.',
     };
 
     const CHAIN_FIELDS = [
@@ -49,6 +53,7 @@ window.__ModuleLoader__.load({
 
     const GLOBAL_FIELDS = [
       ['autoStart', 'Auto start', 'On activation, start one round for every chain that is idle.'],
+      ['keepSpawningOnOutage', 'Keep spawning when the LLM server is down', 'When a round fails because the LLM server is unreachable (503 connect-refused / acp-proxy failure), the driver pauses new rounds by default. Tick this box to resume and keep spawning through outages; untick to pause on the next outage.'],
       ['stateDir', 'State directory', 'Where ledgers live; empty = ~/.local/state/dsh-round-driver.'],
       ['configFile', 'Config file', 'Where overrides are saved; empty = ~/.config/dsh-round-driver/config.json.'],
     ];
@@ -111,7 +116,7 @@ window.__ModuleLoader__.load({
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const data = await res.json();
           setStatus(data);
-          setDraft((prev) => prev ?? { enabled: data.enabled, autoStart: data.autoStart, stateDir: data.stateDir, configFile: data.configFile, chains: data.chains.map((chain) => ({ ...chain })) });
+          setDraft((prev) => prev ?? { enabled: data.enabled, autoStart: data.autoStart, keepSpawningOnOutage: Boolean(data.keepSpawningOnOutage), stateDir: data.stateDir, configFile: data.configFile, chains: data.chains.map((chain) => ({ ...chain })) });
           setError('');
         } catch (e) {
           setError(e instanceof Error ? e.message : String(e));
@@ -135,7 +140,7 @@ window.__ModuleLoader__.load({
         if (!draft) return;
         setBusy(true);
         try {
-          await post({ enabled: draft.enabled, autoStart: draft.autoStart, stateDir: draft.stateDir, configFile: draft.configFile, chains: draft.chains });
+          await post({ enabled: draft.enabled, autoStart: draft.autoStart, keepSpawningOnOutage: Boolean(draft.keepSpawningOnOutage), stateDir: draft.stateDir, configFile: draft.configFile, chains: draft.chains });
           setNote(T.saved);
           setDraft(null);
           await load();
@@ -184,7 +189,9 @@ window.__ModuleLoader__.load({
           !status ? h('div', { style: S.muted }, T.loading) : h('div', null,
             h('div', { style: S.row }, h('span', null, T.enabled), h('span', { style: S.badge(enabled) }, enabled ? 'on' : 'off')),
             h('div', { style: S.row }, h('span', null, T.active), h('span', null, status.active ? `yes (${(status.chains.find((c) => c.active)?.activeSessions ?? []).join(', ')})` : T.inactive)),
-            h('div', { style: S.row }, h('span', null, T.next), h('span', null, enabled ? 'when a managed round ends' : 'disabled')),
+            h('div', { style: S.row }, h('span', null, T.outagePause), h('span', null, status.outagePaused ? T.outagePaused : 'no')),
+            h('div', { style: S.row }, h('span', null, T.next), h('span', null, status.outagePaused ? 'paused — tick the box below to resume' : enabled ? 'when a managed round ends' : 'disabled')),
+            status.outagePaused ? h('div', { style: { fontSize: 11, opacity: 0.7, marginTop: 2 } }, T.outageDetail, status.outage?.at ? ` (since ${fmtTime(status.outage.at)})` : '') : null,
             h('div', { style: S.row }, h('span', null, T.rounds), h('span', null, String(status.rounds ?? 0))),
             h('div', { style: S.row }, h('span', null, T.tokens), h('span', null, String(status.tokens ?? 0))),
             h('div', { style: S.row }, h('span', null, T.tokps), h('span', null, String(status.tokPerSec ?? 0))),
@@ -217,7 +224,7 @@ window.__ModuleLoader__.load({
           h('div', { style: S.h }, T.config),
           h('div', { style: { ...S.muted, marginBottom: 8, fontSize: 12 } }, T.note),
           draft ? h('div', null,
-            GLOBAL_FIELDS.map(([name, label, hint]) => h(Field, { key: name, name, label, hint, kind: name === 'autoStart' ? 'boolean' : 'string', value: draft[name], onChange: (n, v) => setGlobalField(n, v), disabled })),
+            GLOBAL_FIELDS.map(([name, label, hint]) => h(Field, { key: name, name, label, hint, kind: (name === 'autoStart' || name === 'keepSpawningOnOutage') ? 'boolean' : 'string', value: draft[name], onChange: (n, v) => setGlobalField(n, v), disabled })),
             h('div', { style: { marginTop: 10 } }, h('button', { style: S.btn, disabled, onClick: saveAll }, T.save)),
           ) : h('div', { style: S.muted }, T.loading),
         ),

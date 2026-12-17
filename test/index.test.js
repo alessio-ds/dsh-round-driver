@@ -183,6 +183,96 @@ test("saves config overrides to the plugin config file", async () => {
   assert.ok(existsSync(join(dir, "config.json")));
 });
 
+async function postConfig(harness, body) {
+  const route = harness.routes.find((entry) => entry.path === "/round-driver/api/config");
+  assert.ok(route);
+  const listeners = {};
+  const req = { method: "POST", on(event, fn) { listeners[event] = fn; }, destroy() {} };
+  let out = "";
+  const res = { writeHead() {}, end(chunk) { out = chunk; } };
+  const done = route.handler(req, res);
+  listeners.data(Buffer.from(JSON.stringify(body)));
+  listeners.end();
+  await done;
+  return JSON.parse(out);
+}
+
+function statusOf(harness) {
+  const route = harness.routes.find((entry) => entry.path === "/round-driver/api/status");
+  assert.ok(route);
+  let out = "";
+  route.handler({ method: "GET" }, { writeHead() {}, end(chunk) { out = chunk; } });
+  return JSON.parse(out);
+}
+
+function llmOutage(message = '503 "acp-proxy failure: connect-refused <private-host>:8888 (circuit open, next probe +45s)"') {
+  return { type: "turn/end", data: { reason: { kind: "error", error: { message, code: "SERVER" } } } };
+}
+
+test("pauses spawning when a round fails because the LLM server is unreachable, and resumes when ticked", async () => {
+  const dir = tempDir();
+  seedLedger(dir, ["s1"]);
+  const harness = makeHarness();
+  apply(harness.ctx, config(dir));
+  handler(harness, "session/event")(session("s1"), llmOutage());
+  await tick();
+  assert.equal(harness.spawns.length, 0);
+  let status = statusOf(harness);
+  assert.equal(status.outagePaused, true);
+  assert.equal(status.keepSpawningOnOutage, false);
+  assert.match(status.outage.message, /connect-refused/);
+  const result = await postConfig(harness, { keepSpawningOnOutage: true });
+  assert.equal(result.ok, true);
+  await tick();
+  assert.equal(harness.spawns.length, 1);
+  status = statusOf(harness);
+  assert.equal(status.outagePaused, false);
+  assert.equal(status.keepSpawningOnOutage, true);
+  const stored = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
+  assert.equal(stored.keepSpawningOnOutage, true);
+});
+
+test("still spawns after an ordinary error", async () => {
+  const dir = tempDir();
+  seedLedger(dir, ["s1"]);
+  const harness = makeHarness();
+  apply(harness.ctx, config(dir));
+  handler(harness, "session/event")(session("s1"), { type: "turn/end", data: { reason: { kind: "error", error: { message: "boom", code: "SERVER" } } } });
+  await tick();
+  assert.equal(harness.spawns.length, 1);
+  assert.equal(statusOf(harness).outagePaused, false);
+});
+
+test("keeps spawning through an outage when the box is already ticked", async () => {
+  const dir = tempDir();
+  seedLedger(dir, ["s1"]);
+  const harness = makeHarness();
+  apply(harness.ctx, config(dir, { keepSpawningOnOutage: true }));
+  handler(harness, "session/event")(session("s1"), llmOutage());
+  await tick();
+  assert.equal(harness.spawns.length, 1);
+  assert.equal(statusOf(harness).outagePaused, false);
+});
+
+test("a persisted outage pause survives reload and blocks autoStart until ticked", async () => {
+  const dir = tempDir();
+  seedLedger(dir, ["s1"]);
+  const first = makeHarness();
+  apply(first.ctx, config(dir));
+  handler(first, "session/event")(session("s1"), llmOutage());
+  await tick();
+  assert.equal(first.spawns.length, 0);
+  const second = makeHarness();
+  apply(second.ctx, config(dir, { autoStart: true }));
+  await tick();
+  assert.equal(second.spawns.length, 0);
+  assert.equal(statusOf(second).outagePaused, true);
+  await postConfig(second, { keepSpawningOnOutage: true });
+  await tick();
+  assert.equal(second.spawns.length, 1);
+  assert.equal(statusOf(second).outagePaused, false);
+});
+
 test("client registers the sidebar page and the row config", async () => {
   const registered = [];
   globalThis.window = { __ModuleLoader__: { load: (spec) => { globalThis.__spec = spec; } } };

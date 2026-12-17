@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -28,6 +28,7 @@ const Config = z.object({
   autoStart: z.boolean().default(true).description("On activation, start one round per idle chain."),
   stateDir: z.string().default("").description("Directory for ledgers; empty = ~/.local/state/dsh-round-driver."),
   configFile: z.string().default("").description("Where overrides are saved; empty = ~/.config/dsh-round-driver/config.json."),
+  keepSpawningOnOutage: z.boolean().default(false).description("Keep spawning rounds when a round fails because the LLM server is unreachable (503 connect-refused / acp-proxy failure). Default false pauses spawning; tick to resume and keep spawning through outages."),
   chains: z.array(Chain).default([]).description("Independent round chains, one per workspace/prompt."),
 });
 
@@ -199,6 +200,41 @@ function apply(ctx, loaderConfig) {
   const titleService = () => ctx.get("sessionTitle");
   const agentsService = () => ctx.get("agents");
 
+  // LLM server outage circuit breaker. When a managed round ends with an
+  // acp-proxy connect-refused / circuit-open error the driver pauses spawning
+  // and remembers the pause in <stateDir>/outage.json, so a reload or autoStart
+  // does not spawn another empty session. Ticking keepSpawningOnOutage in the
+  // page clears the pause and resumes (and keeps spawning through outages).
+  const outageFile = () => join(config.stateDir, "outage.json");
+  function readOutage() {
+    try {
+      return JSON.parse(readFileSync(outageFile(), "utf8"));
+    } catch {
+      return null;
+    }
+  }
+  function writeOutage(info) {
+    try {
+      mkdirSync(dirname(outageFile()), { recursive: true });
+      writeFileSync(outageFile(), JSON.stringify(info, null, 2));
+    } catch (error) {
+      logger.warn(`round-driver: outage state write failed: ${String(error)}`);
+    }
+  }
+  function clearOutage() {
+    try {
+      unlinkSync(outageFile());
+    } catch {}
+  }
+  function outagePaused() {
+    return !config.keepSpawningOnOutage && Boolean(readOutage());
+  }
+  function isLlmOutage(reason) {
+    if (!reason || reason.kind !== "error") return false;
+    const message = String(reason.error?.message ?? reason.message ?? "");
+    return /connect-refused|acp-proxy failure|circuit open|ECONNREFUSED/i.test(message);
+  }
+
   function refreshIndex() {
     chainBySession.clear();
     for (const chain of config.chains) {
@@ -332,10 +368,10 @@ function apply(ctx, loaderConfig) {
   }
 
   function scheduleSpawn(chain, parent) {
-    if (!config.enabled || !chain.enabled || disposed || timers.has(chain.id) || pending.has(chain.id)) return;
+    if (!config.enabled || !chain.enabled || disposed || timers.has(chain.id) || pending.has(chain.id) || outagePaused()) return;
     timers.set(chain.id, setTimeout(async () => {
       timers.delete(chain.id);
-      if (disposed || !config.enabled || !chain.enabled) return;
+      if (disposed || !config.enabled || !chain.enabled || outagePaused()) return;
       if (managedActive(chain).length >= chain.maxConcurrent) return;
       const last = readLedger(ledgerFor(chain, config)).at(-1);
       if (last && last.sessionId !== parent) return;
@@ -356,6 +392,21 @@ function apply(ctx, loaderConfig) {
         usage.delete(session.id);
         const reason = event.data?.reason ?? {};
         if (reason.kind === "aborted" && !chain.spawnOnAbort) return;
+        if (isLlmOutage(reason) && !config.keepSpawningOnOutage) {
+          writeOutage({
+            at: Date.now(),
+            chainId: chain.id,
+            sessionId: session.id,
+            message: String(reason.error?.message ?? reason.message ?? ""),
+          });
+          const timer = timers.get(chain.id);
+          if (timer) {
+            clearTimeout(timer);
+            timers.delete(chain.id);
+          }
+          logger.warn(`round-driver: LLM server unreachable; paused spawning for chain ${chain.id}`);
+          return;
+        }
         if (managedActive(chain).filter((id) => id !== session.id).length >= chain.maxConcurrent) return;
         scheduleSpawn(chain, session.id);
         return;
@@ -417,6 +468,9 @@ function apply(ctx, loaderConfig) {
           autoStart: config.autoStart,
           stateDir: config.stateDir,
           configFile: config.configFile,
+          keepSpawningOnOutage: Boolean(config.keepSpawningOnOutage),
+          outagePaused: outagePaused(),
+          outage: readOutage(),
           chains,
           rounds: chains.reduce((sum, chain) => sum + chain.rounds, 0),
           tokens: chains.reduce((sum, chain) => sum + chain.tokens, 0),
@@ -444,11 +498,14 @@ function apply(ctx, loaderConfig) {
         }
         try {
           const input = JSON.parse(await readBody(req) || "{}");
+          const wasEnabled = config.enabled;
+          const hadOutage = Boolean(readOutage());
           const next = { ...config };
           if (typeof input.enabled === "boolean") next.enabled = input.enabled;
           if (typeof input.autoStart === "boolean") next.autoStart = input.autoStart;
           if (typeof input.stateDir === "string") next.stateDir = input.stateDir || defaultStateDir();
           if (typeof input.configFile === "string") next.configFile = input.configFile || defaultConfigFile();
+          if (typeof input.keepSpawningOnOutage === "boolean") next.keepSpawningOnOutage = input.keepSpawningOnOutage;
           if (Array.isArray(input.chains)) {
             next.chains = input.chains.map((raw) => {
               const chain = { id: String(raw.id ?? "default"), enabled: Boolean(raw.enabled), titlePrefix: String(raw.titlePrefix ?? "round"), promptFile: String(raw.promptFile ?? ""), prompt: String(raw.prompt ?? ""), cwd: String(raw.cwd ?? ""), agentPreset: String(raw.agentPreset ?? ""), maxConcurrent: Math.max(1, Math.floor(Number(raw.maxConcurrent) || 1)), spawnDelaySeconds: Math.max(0, Math.floor(Number(raw.spawnDelaySeconds) || 0)), spawnOnAbort: Boolean(raw.spawnOnAbort), ledgerPath: String(raw.ledgerPath ?? "") };
@@ -458,6 +515,24 @@ function apply(ctx, loaderConfig) {
           config = normalizeConfig(next);
           saveConfig(config);
           refreshIndex();
+          // Resume: ticking keepSpawningOnOutage clears an outage pause, and
+          // pressing Start (enabled false -> true) clears it too. Then start
+          // idle chains right away instead of waiting for the next round end.
+          let resumed = false;
+          if (input.keepSpawningOnOutage === true && hadOutage) {
+            clearOutage();
+            resumed = true;
+          }
+          if (input.enabled === true && !wasEnabled) {
+            clearOutage();
+            resumed = true;
+          }
+          if (resumed && config.enabled) {
+            for (const chain of config.chains) {
+              if (!chain.enabled || managedActive(chain).length > 0) continue;
+              scheduleSpawn(chain, readLedger(ledgerFor(chain, config)).at(-1)?.sessionId ?? null);
+            }
+          }
           reply(200, { ok: true, config });
         } catch (error) {
           reply(400, { error: error instanceof Error ? error.message : String(error) });
@@ -468,7 +543,7 @@ function apply(ctx, loaderConfig) {
 
   refreshIndex();
 
-  if (config.enabled && config.autoStart) {
+  if (config.enabled && config.autoStart && !outagePaused()) {
     for (const chain of config.chains) {
       if (!chain.enabled) continue;
       if (managedActive(chain).length > 0) continue;
