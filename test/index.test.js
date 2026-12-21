@@ -33,7 +33,8 @@ function makeHarness() {
           create: async (options) => {
             spawns.push(options);
             const session = { id: options.sessionId, snapshotEvents: () => [] };
-            agents.push({ id: options.sessionId, session, status: "idle", followup() {} });
+            const agent = { id: options.sessionId, session, status: "idle", followups: [], followup(message) { this.followups.push(message); } };
+            agents.push(agent);
             return {};
           },
           resolveAgent: async (id) => ({ agent: agents.find((agent) => agent.id === id) }),
@@ -81,6 +82,15 @@ function session(id) {
 
 async function tick() {
   await new Promise((resolve) => setTimeout(resolve, 40));
+}
+
+async function waitFor(predicate, timeoutMs = 4000) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (predicate()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return predicate();
 }
 
 function handler(harness, event) {
@@ -288,4 +298,61 @@ test("client registers the sidebar page and the row config", async () => {
   const names = registered.map((entry) => entry.name);
   assert.ok(names.includes("sidebar.panellist"));
   assert.ok(names.includes("main"));
+});
+
+test("monitor command output spawns a session with the alert appended, and no auto-chain follows", async () => {
+  const dir = tempDir();
+  const harness = makeHarness();
+  apply(harness.ctx, config(dir, { autoStart: true, monitorCommand: "echo ALERT_FROM_MONITOR", monitorIntervalSeconds: 1 }));
+  assert.equal(await waitFor(() => harness.spawns.length === 1), true);
+  const agent = harness.agents.find((entry) => entry.id === harness.spawns[0].sessionId);
+  const text = agent.followups.map((message) => JSON.stringify(message)).join("\n");
+  assert.match(text, /go/);
+  assert.match(text, /ALERT_FROM_MONITOR/);
+  const chain = statusOf(harness).chains[0];
+  assert.equal(chain.monitor.code, 0);
+  assert.match(chain.monitor.output, /ALERT_FROM_MONITOR/);
+  handler(harness, "session/event")(session(harness.spawns[0].sessionId), { type: "turn/end", data: { reason: { kind: "completed" } } });
+  await tick();
+  assert.equal(harness.spawns.length, 1);
+});
+
+test("monitor command with no output does not spawn and is exposed in status", async () => {
+  const dir = tempDir();
+  const harness = makeHarness();
+  apply(harness.ctx, config(dir, { autoStart: true, monitorCommand: "true", monitorIntervalSeconds: 1 }));
+  assert.equal(await waitFor(() => statusOf(harness).chains[0].monitor !== null), true);
+  await tick();
+  assert.equal(harness.spawns.length, 0);
+  const chain = statusOf(harness).chains[0];
+  assert.equal(chain.monitor.code, 0);
+  assert.equal(chain.monitor.output, "");
+  assert.equal(chain.monitorCommand, "true");
+  assert.equal(chain.monitorIntervalSeconds, 1);
+});
+
+test("a monitor command killed at its timeout with no output stays quiet", async () => {
+  const dir = tempDir();
+  const harness = makeHarness();
+  apply(harness.ctx, config(dir, { autoStart: true, monitorCommand: "sleep 30", monitorIntervalSeconds: 1 }));
+  assert.equal(await waitFor(() => statusOf(harness).chains[0].monitor !== null, 6000), true);
+  await tick();
+  assert.equal(harness.spawns.length, 0);
+  const chain = statusOf(harness).chains[0];
+  assert.equal(chain.monitor.code, -1);
+  assert.equal(chain.monitor.output, "");
+});
+
+test("config POST saves monitor fields and status exposes them", async () => {
+  const dir = tempDir();
+  const harness = makeHarness();
+  apply(harness.ctx, config(dir));
+  const result = await postConfig(harness, { chains: [{ id: "m", enabled: true, prompt: "go", cwd: dir, monitorCommand: "echo hi", monitorIntervalSeconds: 5, ledgerPath: join(dir, "ledger.jsonl") }] });
+  assert.equal(result.ok, true);
+  assert.equal(result.config.chains[0].monitorCommand, "echo hi");
+  assert.equal(result.config.chains[0].monitorIntervalSeconds, 5);
+  const chain = statusOf(harness).chains[0];
+  assert.equal(chain.monitorCommand, "echo hi");
+  assert.equal(chain.monitorIntervalSeconds, 5);
+  assert.equal(chain.monitor, null);
 });

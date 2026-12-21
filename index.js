@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import z from "@deepseek-ai/schemastery";
 
@@ -20,6 +20,8 @@ const Chain = z.object({
   maxConcurrent: z.number().step(1).min(1).max(8).default(1),
   spawnDelaySeconds: z.number().step(1).min(0).max(600).default(60),
   spawnOnAbort: z.boolean().default(false),
+  monitorCommand: z.string().default("").description("Shell command (bash -lc in cwd) run periodically; non-empty output spawns a fresh session with the output appended to the prompt. When set, this chain only spawns on monitor output (no autoStart, no spawn after turn end)."),
+  monitorIntervalSeconds: z.number().step(1).min(1).max(86400).default(60).description("Seconds between monitor command runs."),
   ledgerPath: z.string().default(""),
 });
 
@@ -33,7 +35,7 @@ const Config = z.object({
 });
 
 const SESSION_DIR = join(homedir(), ".dsh", "sessions");
-const CHAIN_FIELDS = ["id", "enabled", "titlePrefix", "promptFile", "prompt", "cwd", "agentPreset", "maxConcurrent", "spawnDelaySeconds", "spawnOnAbort", "ledgerPath"];
+const CHAIN_FIELDS = ["id", "enabled", "titlePrefix", "promptFile", "prompt", "cwd", "agentPreset", "maxConcurrent", "spawnDelaySeconds", "spawnOnAbort", "monitorCommand", "monitorIntervalSeconds", "ledgerPath"];
 
 function pad(n) {
   return String(n).padStart(2, "0");
@@ -68,6 +70,8 @@ function normalizeConfig(raw) {
         maxConcurrent: raw.maxConcurrent ?? 1,
         spawnDelaySeconds: raw.spawnDelaySeconds ?? 60,
         spawnOnAbort: raw.spawnOnAbort ?? false,
+        monitorCommand: raw.monitorCommand ?? "",
+        monitorIntervalSeconds: raw.monitorIntervalSeconds ?? 60,
         ledgerPath: raw.ledgerPath ?? "",
       }];
     } else {
@@ -195,6 +199,8 @@ function apply(ctx, loaderConfig) {
   const chainBySession = new Map();
   const timers = new Map();
   const pending = new Set();
+  const monitorTimers = new Map();
+  const monitorState = new Map();
   let disposed = false;
 
   const titleService = () => ctx.get("sessionTitle");
@@ -323,7 +329,7 @@ function apply(ctx, loaderConfig) {
     }
   }
 
-  async function spawn(chain, parent) {
+  async function spawn(chain, parent, extraText = "") {
     if (disposed || pending.has(chain.id)) return;
     pending.add(chain.id);
     try {
@@ -352,14 +358,16 @@ function apply(ctx, loaderConfig) {
           logger.warn(`round-driver: workspace attach failed: ${String(error)}`);
         }
       }
-      const text = readPrompt(chain);
+      const parts = [String(readPrompt(chain) ?? "").trim(), String(extraText ?? "").trim()].filter(Boolean);
+      const text = parts.join("\n\n");
       if (!text.trim()) throw new Error("empty prompt");
       const message = createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } });
       agent.followup(message);
       await ctx.sessions.flush(agent.session);
-      appendLedger(chain, { sessionId, parent: parent ?? null, at: Date.now() });
+      const triggeredByMonitor = Boolean(String(extraText ?? "").trim());
+      appendLedger(chain, { sessionId, parent: parent ?? null, at: Date.now(), ...(triggeredByMonitor ? { trigger: "monitor" } : {}) });
       chainBySession.set(sessionId, chain.id);
-      logger.info(`round-driver: spawned ${sessionId} for chain ${chain.id} (parent ${parent ?? "none"})`);
+      logger.info(`round-driver: spawned ${sessionId} for chain ${chain.id} (parent ${parent ?? "none"}${triggeredByMonitor ? ", monitor" : ""})`);
     } catch (error) {
       logger.warn(`round-driver: spawn failed: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
@@ -368,6 +376,7 @@ function apply(ctx, loaderConfig) {
   }
 
   function scheduleSpawn(chain, parent) {
+    if (chain.monitorCommand) return;
     if (!config.enabled || !chain.enabled || disposed || timers.has(chain.id) || pending.has(chain.id) || outagePaused()) return;
     timers.set(chain.id, setTimeout(async () => {
       timers.delete(chain.id);
@@ -377,6 +386,73 @@ function apply(ctx, loaderConfig) {
       if (last && last.sessionId !== parent) return;
       await spawn(chain, parent);
     }, Math.max(0, chain.spawnDelaySeconds) * 1000));
+  }
+
+  function monitorIntervalOf(chain) {
+    const value = Number(chain.monitorIntervalSeconds ?? 60);
+    return Number.isFinite(value) ? Math.min(86400, Math.max(1, Math.floor(value))) : 60;
+  }
+
+  function runMonitorCommand(chain) {
+    return new Promise((resolvePromise) => {
+      try {
+        execFile("bash", ["-lc", chain.monitorCommand], {
+          cwd: chain.cwd || undefined,
+          timeout: Math.min(300000, Math.max(2000, monitorIntervalOf(chain) * 1000)),
+          maxBuffer: 1024 * 1024,
+        }, (error, stdout, stderr) => {
+          resolvePromise({ error, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+        });
+      } catch (error) {
+        resolvePromise({ error, stdout: "", stderr: "" });
+      }
+    });
+  }
+
+  function scheduleMonitor(chain) {
+    if (disposed || !config.enabled || !chain.enabled || !chain.monitorCommand) return;
+    if (monitorTimers.has(chain.id)) return;
+    const timer = setTimeout(() => {
+      monitorTimers.delete(chain.id);
+      void monitorCycle(chain);
+    }, monitorIntervalOf(chain) * 1000);
+    monitorTimers.set(chain.id, timer);
+    timer.unref?.();
+  }
+
+  function scheduleMonitors() {
+    for (const chain of config.chains) {
+      if (chain.monitorCommand) scheduleMonitor(chain);
+    }
+  }
+
+  function clearMonitorTimers() {
+    for (const timer of monitorTimers.values()) clearTimeout(timer);
+    monitorTimers.clear();
+  }
+
+  async function monitorCycle(chain) {
+    try {
+      if (disposed || !config.enabled || !chain.enabled || !chain.monitorCommand || outagePaused()) return;
+      if (pending.has(chain.id) || timers.has(chain.id)) return;
+      const startedAt = Date.now();
+      const result = await runMonitorCommand(chain);
+      let output = [String(result.stdout ?? "").trim(), String(result.stderr ?? "").trim()].filter(Boolean).join("\n");
+      // A monitor that is quiet until its timeout is normal (lead_monitor.py
+      // checks and sleeps); only a real failure should wake a session.
+      if (!output && result.error && !result.error.killed) output = `monitor command failed: ${result.error.message || String(result.error)}`;
+      if (output.length > 4000) output = `${output.slice(0, 4000)}\n…`;
+      const code = result.error ? (typeof result.error.code === "number" ? result.error.code : -1) : 0;
+      monitorState.set(chain.id, { at: startedAt, doneAt: Date.now(), code, output });
+      if (disposed || !output) return;
+      if (managedActive(chain).length >= chain.maxConcurrent) return;
+      const last = readLedger(ledgerFor(chain, config)).at(-1);
+      await spawn(chain, last?.sessionId ?? null, `--- monitor alert (${formatLocal(new Date())}) ---\n${output}\n--- end monitor alert ---`);
+    } catch (error) {
+      logger.warn(`round-driver: monitor failed for chain ${chain.id}: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      scheduleMonitor(chain);
+    }
   }
 
   ctx.effect(() => {
@@ -424,6 +500,7 @@ function apply(ctx, loaderConfig) {
       disposed = true;
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
+      clearMonitorTimers();
     };
   }, "round-driver lifecycle");
 
@@ -447,6 +524,9 @@ function apply(ctx, loaderConfig) {
             maxConcurrent: chain.maxConcurrent,
             spawnDelaySeconds: chain.spawnDelaySeconds,
             spawnOnAbort: chain.spawnOnAbort,
+            monitorCommand: String(chain.monitorCommand ?? ""),
+            monitorIntervalSeconds: monitorIntervalOf(chain),
+            monitor: monitorState.get(chain.id) ?? null,
             ledgerPath: ledgerFor(chain, config),
             active: activeSessions.length > 0,
             activeSessions,
@@ -508,13 +588,15 @@ function apply(ctx, loaderConfig) {
           if (typeof input.keepSpawningOnOutage === "boolean") next.keepSpawningOnOutage = input.keepSpawningOnOutage;
           if (Array.isArray(input.chains)) {
             next.chains = input.chains.map((raw) => {
-              const chain = { id: String(raw.id ?? "default"), enabled: Boolean(raw.enabled), titlePrefix: String(raw.titlePrefix ?? "round"), promptFile: String(raw.promptFile ?? ""), prompt: String(raw.prompt ?? ""), cwd: String(raw.cwd ?? ""), agentPreset: String(raw.agentPreset ?? ""), maxConcurrent: Math.max(1, Math.floor(Number(raw.maxConcurrent) || 1)), spawnDelaySeconds: Math.max(0, Math.floor(Number(raw.spawnDelaySeconds) || 0)), spawnOnAbort: Boolean(raw.spawnOnAbort), ledgerPath: String(raw.ledgerPath ?? "") };
+              const chain = { id: String(raw.id ?? "default"), enabled: Boolean(raw.enabled), titlePrefix: String(raw.titlePrefix ?? "round"), promptFile: String(raw.promptFile ?? ""), prompt: String(raw.prompt ?? ""), cwd: String(raw.cwd ?? ""), agentPreset: String(raw.agentPreset ?? ""), maxConcurrent: Math.max(1, Math.floor(Number(raw.maxConcurrent) || 1)), spawnDelaySeconds: Math.max(0, Math.floor(Number(raw.spawnDelaySeconds) || 0)), spawnOnAbort: Boolean(raw.spawnOnAbort), monitorCommand: String(raw.monitorCommand ?? ""), monitorIntervalSeconds: Math.min(86400, Math.max(1, Math.floor(Number(raw.monitorIntervalSeconds) || 60))), ledgerPath: String(raw.ledgerPath ?? "") };
               return chain;
             });
           }
           config = normalizeConfig(next);
           saveConfig(config);
           refreshIndex();
+          clearMonitorTimers();
+          scheduleMonitors();
           // Resume: ticking keepSpawningOnOutage clears an outage pause, and
           // pressing Start (enabled false -> true) clears it too. Then start
           // idle chains right away instead of waiting for the next round end.
@@ -542,6 +624,7 @@ function apply(ctx, loaderConfig) {
   });
 
   refreshIndex();
+  scheduleMonitors();
 
   if (config.enabled && config.autoStart && !outagePaused()) {
     for (const chain of config.chains) {

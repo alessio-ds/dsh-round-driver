@@ -48,6 +48,8 @@ window.__ModuleLoader__.load({
       ['maxConcurrent', 'Max concurrent rounds', 'How many rounds of this chain may run at once (1 = strictly sequential).'],
       ['spawnDelaySeconds', 'Spawn delay (seconds)', 'Wait after a round ends before starting the next one.'],
       ['spawnOnAbort', 'Spawn after a user abort', 'Also start the next round when the user stops a round.'],
+      ['monitorCommand', 'Monitor command (optional)', 'Shell command run with bash -lc in the workspace directory on a timer. Any non-empty stdout/stderr output spawns a fresh session for this chain with the output appended after the prompt. When set, this chain no longer auto-starts or chains rounds on turn end — it only reacts to monitor output.'],
+      ['monitorIntervalSeconds', 'Monitor interval (seconds)', 'How often to run the monitor command (1–86400).'],
       ['ledgerPath', 'Ledger path', 'Where this chain\'s spawn history is stored (empty = ~/.local/state/dsh-round-driver/<chain>/ledger.jsonl).'],
     ];
 
@@ -101,6 +103,21 @@ window.__ModuleLoader__.load({
       if (s < 60) return `${s}s`;
       const m = Math.floor(s / 60);
       return `${m}${T.minutes} ${s % 60}s`;
+    }
+
+    function fmtTokens(value) {
+      const n = Number(value ?? 0);
+      if (!Number.isFinite(n) || n <= 0) return '0';
+      if (n < 1000) return String(Math.round(n));
+      if (n < 1e6) return `${(n / 1e3).toFixed(2)} K`;
+      if (n < 1e9) return `${(n / 1e6).toFixed(2)} M`;
+      return `${(n / 1e9).toFixed(2)} B`;
+    }
+
+    function fmtTokps(value) {
+      const n = Number(value ?? 0);
+      if (!Number.isFinite(n) || n <= 0) return '0';
+      return n.toFixed(2);
     }
 
     function Page() {
@@ -175,7 +192,7 @@ window.__ModuleLoader__.load({
 
       const setGlobalField = (name, value) => setDraft((prev) => ({ ...prev, [name]: value }));
 
-      const addChain = () => setDraft((prev) => ({ ...prev, chains: [...prev.chains, { id: `chain${prev.chains.length + 1}`, enabled: true, titlePrefix: 'round', cwd: '', promptFile: '', prompt: '', agentPreset: '', maxConcurrent: 1, spawnDelaySeconds: 60, spawnOnAbort: false, ledgerPath: '' }] }));
+      const addChain = () => setDraft((prev) => ({ ...prev, chains: [...prev.chains, { id: `chain${prev.chains.length + 1}`, enabled: true, titlePrefix: 'round', cwd: '', promptFile: '', prompt: '', agentPreset: '', maxConcurrent: 1, spawnDelaySeconds: 60, spawnOnAbort: false, monitorCommand: '', monitorIntervalSeconds: 60, ledgerPath: '' }] }));
 
       const disabled = !draft || busy;
       const enabled = draft?.enabled ?? status?.enabled ?? false;
@@ -193,8 +210,8 @@ window.__ModuleLoader__.load({
             h('div', { style: S.row }, h('span', null, T.next), h('span', null, status.outagePaused ? 'paused — tick the box below to resume' : enabled ? 'when a managed round ends' : 'disabled')),
             status.outagePaused ? h('div', { style: { fontSize: 11, opacity: 0.7, marginTop: 2 } }, T.outageDetail, status.outage?.at ? ` (since ${fmtTime(status.outage.at)})` : '') : null,
             h('div', { style: S.row }, h('span', null, T.rounds), h('span', null, String(status.rounds ?? 0))),
-            h('div', { style: S.row }, h('span', null, T.tokens), h('span', null, String(status.tokens ?? 0))),
-            h('div', { style: S.row }, h('span', null, T.tokps), h('span', null, String(status.tokPerSec ?? 0))),
+            h('div', { style: S.row }, h('span', null, T.tokens), h('span', null, fmtTokens(status.tokens))),
+            h('div', { style: S.row }, h('span', null, T.tokps), h('span', null, fmtTokps(status.tokPerSec))),
           ),
           h('div', { style: { marginTop: 10 } },
             h('button', { style: S.btn, disabled, onClick: toggle }, enabled ? T.pause : T.start),
@@ -209,13 +226,15 @@ window.__ModuleLoader__.load({
           h('div', { style: S.row }, h('span', null, 'Enabled'), h('span', { style: S.badge(chain.enabled) }, chain.enabled ? 'on' : 'off')),
           h('div', { style: S.row }, h('span', null, T.active), h('span', null, (status?.chains?.[index]?.active) ? 'yes' : T.inactive)),
           h('div', { style: S.row }, h('span', null, T.rounds), h('span', null, String(status?.chains?.[index]?.rounds ?? 0))),
-          h('div', { style: S.row }, h('span', null, T.tokens), h('span', null, String(status?.chains?.[index]?.tokens ?? 0))),
+          h('div', { style: S.row }, h('span', null, T.tokens), h('span', null, fmtTokens(status?.chains?.[index]?.tokens))),
+          h('div', { style: S.row }, h('span', null, T.tokps), h('span', null, fmtTokps(status?.chains?.[index]?.tokPerSec))),
           h('div', { style: S.row }, h('span', null, T.avg), h('span', null, fmtDuration(status?.chains?.[index]?.avgRoundMs))),
           h('div', { style: S.row }, h('span', null, T.last), h('span', null, fmtTime(status?.chains?.[index]?.lastSpawnAt))),
+          status?.chains?.[index]?.monitorCommand ? h('div', { style: S.row }, h('span', null, 'Monitor'), h('span', { title: status.chains[index].monitor?.output || '' }, status.chains[index].monitor ? `${fmtTime(status.chains[index].monitor.at)} (exit ${status.chains[index].monitor.code})` : 'waiting')) : null,
           h('div', { style: { marginTop: 8 } },
             h(Field, { name: 'id', label: 'Chain id', hint: 'Unique name for this chain; it is also the ledger folder name.', kind: 'string', value: chain.id, onChange: (n, v) => setChainField(index, n, v), disabled }),
             h(Field, { name: 'enabled', label: 'Chain enabled', hint: 'Off stops this chain only.', kind: 'boolean', value: chain.enabled, onChange: (n, v) => setChainField(index, n, v), disabled }),
-            CHAIN_FIELDS.map(([name, label, hint]) => h(Field, { key: name, name, label, hint, kind: name === 'spawnOnAbort' ? 'boolean' : (name === 'maxConcurrent' || name === 'spawnDelaySeconds') ? 'number' : (name === 'prompt' ? 'text' : 'string'), value: chain[name], onChange: (n, v) => setChainField(index, n, v), disabled })),
+            CHAIN_FIELDS.map(([name, label, hint]) => h(Field, { key: name, name, label, hint, kind: name === 'spawnOnAbort' ? 'boolean' : (name === 'maxConcurrent' || name === 'spawnDelaySeconds' || name === 'monitorIntervalSeconds') ? 'number' : (name === 'prompt' ? 'text' : 'string'), value: chain[name], onChange: (n, v) => setChainField(index, n, v), disabled })),
           ),
         ))),
         h('div', { style: { marginTop: 8 } }, h('button', { style: S.btn, disabled, onClick: addChain }, '+ Add chain')),
