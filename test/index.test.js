@@ -356,3 +356,49 @@ test("config POST saves monitor fields and status exposes them", async () => {
   assert.equal(chain.monitorIntervalSeconds, 5);
   assert.equal(chain.monitor, null);
 });
+
+function fakeAgent(harness, id, { status = "idle", events = [], header = undefined } = {}) {
+  const agent = {
+    id,
+    status,
+    session: { id, header, snapshotEvents: () => events },
+    followups: [],
+    followup(message) { this.followups.push(message); },
+  };
+  harness.agents.push(agent);
+  return agent;
+}
+
+test("holds the successor while the round still has a running background job", async () => {
+  const dir = tempDir();
+  seedLedger(dir, ["s1"]);
+  const harness = makeHarness();
+  fakeAgent(harness, "s1", { status: "idle" });
+  const liveJobs = [{ id: "j1", owner: "s1", status: "running" }];
+  const baseGet = harness.ctx.get.bind(harness.ctx);
+  harness.ctx.get = (name) => (name === "jobs" ? { list: () => liveJobs } : baseGet(name));
+  apply(harness.ctx, config(dir));
+  handler(harness, "session/event")(session("s1"), { type: "turn/end", data: { reason: { kind: "completed" } } });
+  await tick();
+  assert.equal(harness.spawns.length, 0);
+  liveJobs[0].status = "completed";
+  handler(harness, "agent/status")({ agent: harness.agents[0], status: "idle" });
+  await tick();
+  assert.equal(harness.spawns.length, 1);
+});
+
+test("holds the successor while a previous round has a running subagent descendant", async () => {
+  const dir = tempDir();
+  seedLedger(dir, ["s1"]);
+  const harness = makeHarness();
+  fakeAgent(harness, "s1", { status: "idle" });
+  const child = fakeAgent(harness, "critic-1", { status: "running", header: { origin: "subagent", parentSession: "s1" } });
+  apply(harness.ctx, config(dir));
+  handler(harness, "session/event")(session("s1"), { type: "turn/end", data: { reason: { kind: "completed" } } });
+  await tick();
+  assert.equal(harness.spawns.length, 0);
+  child.status = "idle";
+  handler(harness, "agent/status")({ agent: harness.agents[0], status: "idle" });
+  await tick();
+  assert.equal(harness.spawns.length, 1);
+});

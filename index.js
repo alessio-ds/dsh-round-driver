@@ -280,9 +280,90 @@ function apply(ctx, loaderConfig) {
         continue;
       }
       const summary = logFor(sessionId);
-      if (summary?.active && now - summary.lastTurnEndAt < 12 * 60 * 60 * 1000) active.push(sessionId);
+      if (summary?.active && now - summary.lastTurnEndAt < 12 * 60 * 60 * 1000) {
+        active.push(sessionId);
+        continue;
+      }
+      // A round is not done while it still has harness-owned work that will
+      // wake it with an inbox message: an unsettled background job or a
+      // running subagent descendant (e.g. the round-end critic spawned with
+      // the async `subagent` tool). Spawning a successor now would overlap
+      // two hunter rounds; hold until that work settles and its follow-up
+      // turn has ended.
+      if (hasActiveJobs(sessionId) || (agent && hasPendingInbox(agent))) {
+        active.push(sessionId);
+        continue;
+      }
+      if (hasRunningSubagentDescendant(sessionId)) active.push(sessionId);
     }
     return active;
+  }
+
+  function jobsService() {
+    try {
+      return (typeof ctx.get === "function" ? ctx.get("jobs") : undefined) ?? ctx.jobs ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  // A session that still owns a running/stopping background job will be woken
+  // by its completion notice when the job settles; a successor spawned before
+  // that would overlap two rounds. The jobs registry is authoritative (an
+  // interrupted job is settled on teardown), unlike raw session-log events.
+  function hasActiveJobs(sessionId) {
+    const jobs = jobsService();
+    if (!jobs || typeof jobs.list !== "function") return false;
+    try {
+      const list = jobs.list() ?? [];
+      return list.some((job) => job && job.owner === sessionId && (job.status === "running" || job.status === "stopping"));
+    } catch {
+      return false;
+    }
+  }
+
+  // An unconsumed next-turn inbox splice (e.g. a subagent's completion notice
+  // that has arrived but whose turn has not started yet) also means the
+  // session is about to wake.
+  function hasPendingInbox(agent) {
+    const session = agent?.session;
+    if (!session || typeof session.snapshotEvents !== "function") return false;
+    try {
+      const events = session.snapshotEvents() ?? [];
+      let inboxPending = false;
+      for (const event of events) {
+        if (!event || event.type !== "agent/inbox/spliced" || event.data?.target !== "next-turn") continue;
+        if (Array.isArray(event.data?.inserted) && event.data.inserted.length > 0) inboxPending = true;
+        else if ((event.data?.removedCount ?? 0) > 0 || Array.isArray(event.data?.inserted)) inboxPending = false;
+      }
+      return inboxPending;
+    } catch {
+      return false;
+    }
+  }
+
+  function hasRunningSubagentDescendant(sessionId) {
+    const agents = agentsService();
+    if (!agents || typeof agents.list !== "function") return false;
+    let list;
+    try {
+      list = agents.list();
+    } catch {
+      return false;
+    }
+    if (!Array.isArray(list)) return false;
+    const byId = new Map(list.map((agent) => [agent?.id, agent]));
+    for (const agent of list) {
+      if (!agent || agent.status !== "running") continue;
+      const visited = new Set([agent.id]);
+      let header = agent.session?.header;
+      while (header && header.origin === "subagent" && header.parentSession && !visited.has(header.parentSession)) {
+        if (header.parentSession === sessionId) return true;
+        visited.add(header.parentSession);
+        header = byId.get(header.parentSession)?.session?.header;
+      }
+    }
+    return false;
   }
 
   function chainTotals(chain) {
