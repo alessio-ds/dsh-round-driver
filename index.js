@@ -36,6 +36,9 @@ const Config = z.object({
 
 const SESSION_DIR = join(homedir(), ".dsh", "sessions");
 const CHAIN_FIELDS = ["id", "enabled", "titlePrefix", "promptFile", "prompt", "cwd", "agentPreset", "maxConcurrent", "spawnDelaySeconds", "spawnOnAbort", "monitorCommand", "monitorIntervalSeconds", "ledgerPath"];
+const ledgerCache = new Map();
+const LOG_INDEX_TTL_MS = 15000;
+let logIndex = { at: 0, map: new Map() };
 
 function pad(n) {
   return String(n).padStart(2, "0");
@@ -103,8 +106,15 @@ function ledgerFor(chain, config) {
 }
 
 function readLedger(path) {
-  if (!existsSync(path)) return [];
-  return readFileSync(path, "utf8")
+  let st;
+  try {
+    st = statSync(path);
+  } catch {
+    return [];
+  }
+  const hit = ledgerCache.get(path);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.entries;
+  const entries = readFileSync(path, "utf8")
     .split("\n")
     .filter((line) => line.trim())
     .map((line) => {
@@ -115,10 +125,15 @@ function readLedger(path) {
       }
     })
     .filter(Boolean);
+  ledgerCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, entries });
+  return entries;
 }
 
-function sessionLogPath(sessionId) {
-  const matches = [];
+// One cheap directory scan yields every session's log path; lookups are then
+// O(1) instead of a full ~1,300-dir walk per ledger entry (the status endpoint
+// walks the whole ledger several times per request).
+function buildLogIndex() {
+  const map = new Map();
   const walk = (dir, depth) => {
     let entries;
     try {
@@ -135,16 +150,38 @@ function sessionLogPath(sessionId) {
         continue;
       }
       if (!st.isDirectory()) continue;
-      if (entry === sessionId || entry.endsWith(sessionId)) {
-        matches.push(full);
-        continue;
-      }
+      const log = join(full, "session.v4.jsonl.zstd");
+      if (existsSync(log)) map.set(entry, log);
       if (depth < 1) walk(full, depth + 1);
     }
   };
   walk(SESSION_DIR, 0);
-  const log = matches.map((directory) => join(directory, "session.v4.jsonl.zstd")).find((path) => existsSync(path));
-  return log ?? null;
+  return map;
+}
+
+function refreshLogIndex() {
+  logIndex = { at: Date.now(), map: buildLogIndex() };
+}
+
+function findLogPath(sessionId) {
+  const exact = logIndex.map.get(sessionId);
+  if (exact) return exact;
+  for (const [name, path] of logIndex.map) {
+    if (name.endsWith(sessionId)) return path;
+  }
+  return null;
+}
+
+function sessionLogPath(sessionId) {
+  if (Date.now() - logIndex.at > LOG_INDEX_TTL_MS) refreshLogIndex();
+  let found = findLogPath(sessionId);
+  if (found) return found;
+  // A brand-new session just appeared: refresh at most once every 2 s.
+  if (Date.now() - logIndex.at > 2000) {
+    refreshLogIndex();
+    found = findLogPath(sessionId);
+  }
+  return found;
 }
 
 function readLog(logPath) {
@@ -164,6 +201,7 @@ function summarizeLog(logPath) {
   let lastTurnEndAt = 0;
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
+    if (!line.includes('"turn/start"') && !line.includes('"turn/end"') && !line.includes('"assistant/message"')) continue;
     let event;
     try {
       event = JSON.parse(line);
@@ -202,6 +240,40 @@ function apply(ctx, loaderConfig) {
   const monitorTimers = new Map();
   const monitorState = new Map();
   let disposed = false;
+  let usageSaveTimer = null;
+
+  // Persistent per-session summary cache: on a plugin reload, unchanged logs
+  // are not decompressed + re-parsed again (the old in-memory cache died with
+  // the plugin and made the first status request re-read every session log).
+  const summaryCacheFile = () => join(config.stateDir, "summary_cache.json");
+  function loadSummaryCache() {
+    try {
+      const raw = JSON.parse(readFileSync(summaryCacheFile(), "utf8"));
+      if (!raw || typeof raw !== "object" || !raw.sessions) return;
+      for (const [sessionId, entry] of Object.entries(raw.sessions)) {
+        if (entry && typeof entry === "object" && entry.summary) usage.set(sessionId, entry);
+      }
+    } catch {}
+  }
+  function saveSummaryCache() {
+    try {
+      mkdirSync(config.stateDir, { recursive: true });
+      const sessions = {};
+      for (const [sessionId, entry] of usage) sessions[sessionId] = entry;
+      writeFileSync(summaryCacheFile(), JSON.stringify({ generatedAt: Date.now(), sessions }));
+    } catch (error) {
+      logger.warn(`round-driver: summary cache write failed: ${String(error)}`);
+    }
+  }
+  function scheduleUsageSave() {
+    if (usageSaveTimer) return;
+    usageSaveTimer = setTimeout(() => {
+      usageSaveTimer = null;
+      saveSummaryCache();
+    }, 2000);
+    if (typeof usageSaveTimer.unref === "function") usageSaveTimer.unref();
+  }
+  loadSummaryCache();
 
   const titleService = () => ctx.get("sessionTitle");
   const agentsService = () => ctx.get("agents");
@@ -252,10 +324,16 @@ function apply(ctx, loaderConfig) {
     const cached = usage.get(sessionId);
     const path = sessionLogPath(sessionId);
     if (!path) return cached?.summary ?? null;
-    const mtime = statSync(path).mtimeMs;
-    if (cached && cached.mtime === mtime) return cached.summary;
+    let st;
+    try {
+      st = statSync(path);
+    } catch {
+      return cached?.summary ?? null;
+    }
+    if (cached && cached.path === path && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.summary;
     const summary = summarizeLog(path);
-    usage.set(sessionId, { mtime, summary });
+    usage.set(sessionId, { path, mtimeMs: st.mtimeMs, size: st.size, summary });
+    scheduleUsageSave();
     return summary;
   }
 
@@ -268,6 +346,17 @@ function apply(ctx, loaderConfig) {
     const agents = agentsService();
     const now = Date.now();
     const active = [];
+    // Hoist the O(agents) + O(jobs) lookups out of the per-ledger-entry loop.
+    const subParents = runningSubagentParents();
+    let jobList = null;
+    const jobs = jobsService();
+    if (jobs && typeof jobs.list === "function") {
+      try {
+        jobList = jobs.list() ?? [];
+      } catch {
+        jobList = [];
+      }
+    }
     for (const entry of readLedger(ledgerFor(chain, config))) {
       const sessionId = entry.sessionId;
       if (turnState.has(sessionId)) {
@@ -290,13 +379,40 @@ function apply(ctx, loaderConfig) {
       // the async `subagent` tool). Spawning a successor now would overlap
       // two hunter rounds; hold until that work settles and its follow-up
       // turn has ended.
-      if (hasActiveJobs(sessionId) || (agent && hasPendingInbox(agent))) {
+      if ((jobList && jobList.some((job) => job && job.owner === sessionId && (job.status === "running" || job.status === "stopping"))) || (agent && hasPendingInbox(agent))) {
         active.push(sessionId);
         continue;
       }
-      if (hasRunningSubagentDescendant(sessionId)) active.push(sessionId);
+      if (subParents.has(sessionId)) active.push(sessionId);
     }
     return active;
+  }
+
+  // Session ids that have at least one running subagent descendant (computed
+  // once per managedActive call instead of once per ledger entry).
+  function runningSubagentParents() {
+    const agents = agentsService();
+    if (!agents || typeof agents.list !== "function") return new Set();
+    let list;
+    try {
+      list = agents.list();
+    } catch {
+      return new Set();
+    }
+    if (!Array.isArray(list)) return new Set();
+    const byId = new Map(list.map((agent) => [agent?.id, agent]));
+    const parents = new Set();
+    for (const agent of list) {
+      if (!agent || agent.status !== "running") continue;
+      const visited = new Set([agent.id]);
+      let header = agent.session?.header;
+      while (header && header.origin === "subagent" && header.parentSession && !visited.has(header.parentSession)) {
+        parents.add(header.parentSession);
+        visited.add(header.parentSession);
+        header = byId.get(header.parentSession)?.session?.header;
+      }
+    }
+    return parents;
   }
 
   function jobsService() {
@@ -373,7 +489,8 @@ function apply(ctx, loaderConfig) {
     let lastTurnEndAt = 0;
     let durations = 0;
     let durationSum = 0;
-    for (const entry of readLedger(ledgerFor(chain, config))) {
+    const entries = readLedger(ledgerFor(chain, config));
+    for (const entry of entries) {
       const summary = logFor(entry.sessionId);
       if (!summary) continue;
       tokens += summary.tokens;
@@ -391,7 +508,7 @@ function apply(ctx, loaderConfig) {
       activeMs,
       lastTurnEndAt,
       avgRoundMs: durations ? Math.round(durationSum / durations) : 0,
-      rounds: readLedger(ledgerFor(chain, config)).length,
+      rounds: entries.length,
     };
   }
 
