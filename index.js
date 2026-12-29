@@ -17,7 +17,7 @@ const Chain = z.object({
   prompt: z.string().default(""),
   cwd: z.string().default(""),
   agentPreset: z.string().default(""),
-  maxConcurrent: z.number().step(1).min(1).max(8).default(1),
+  maxConcurrent: z.number().step(1).min(1).max(10).default(1),
   spawnDelaySeconds: z.number().step(1).min(0).max(600).default(60),
   spawnOnAbort: z.boolean().default(false),
   monitorCommand: z.string().default("").description("Shell command (bash -lc in cwd) run periodically; non-empty output spawns a fresh session with the output appended to the prompt. When set, this chain only spawns on monitor output (no autoStart, no spawn after turn end)."),
@@ -580,8 +580,6 @@ function apply(ctx, loaderConfig) {
       timers.delete(chain.id);
       if (disposed || !config.enabled || !chain.enabled || outagePaused()) return;
       if (managedActive(chain).length >= chain.maxConcurrent) return;
-      const last = readLedger(ledgerFor(chain, config)).at(-1);
-      if (last && last.sessionId !== parent) return;
       await spawn(chain, parent);
     }, Math.max(0, chain.spawnDelaySeconds) * 1000));
   }
@@ -809,7 +807,7 @@ function apply(ctx, loaderConfig) {
           }
           if (resumed && config.enabled) {
             for (const chain of config.chains) {
-              if (!chain.enabled || managedActive(chain).length > 0) continue;
+              if (!chain.enabled || managedActive(chain).length >= chain.maxConcurrent) continue;
               scheduleSpawn(chain, readLedger(ledgerFor(chain, config)).at(-1)?.sessionId ?? null);
             }
           }
@@ -827,7 +825,7 @@ function apply(ctx, loaderConfig) {
   if (config.enabled && config.autoStart && !outagePaused()) {
     for (const chain of config.chains) {
       if (!chain.enabled) continue;
-      if (managedActive(chain).length > 0) continue;
+      if (managedActive(chain).length >= chain.maxConcurrent) continue;
       scheduleSpawn(chain, readLedger(ledgerFor(chain, config)).at(-1)?.sessionId ?? null);
     }
   }

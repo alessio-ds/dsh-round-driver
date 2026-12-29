@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { apply } from "../index.js";
+import { apply, Config } from "../index.js";
 
 function makeHarness() {
   const handlers = new Map();
@@ -138,6 +138,35 @@ test("respects maxConcurrent while another managed round is running", async () =
   handler(harness, "session/event")(session("s1"), { type: "turn/end", data: { reason: { kind: "completed" } } });
   await tick();
   assert.equal(harness.spawns.length, 0);
+});
+
+test("runs another round when maxConcurrent is 2 and one round ends", async () => {
+  const dir = tempDir();
+  seedLedger(dir, ["s1", "s2"]);
+  const harness = makeHarness();
+  apply(harness.ctx, config(dir, { maxConcurrent: 2 }));
+  handler(harness, "session/event")(session("s2"), { type: "turn/start", data: { turn: 1 } });
+  handler(harness, "session/event")(session("s1"), { type: "turn/end", data: { reason: { kind: "completed" } } });
+  await tick();
+  assert.equal(harness.spawns.length, 1);
+  assert.match(readFileSync(join(dir, "ledger.jsonl"), "utf8"), /"parent":"s1"/);
+});
+
+test("autoStart tops up to maxConcurrent when one round is still running", async () => {
+  const dir = tempDir();
+  seedLedger(dir, ["s1"]);
+  const harness = makeHarness();
+  const live = fakeAgent(harness, "s1", { status: "running" });
+  assert.ok(live);
+  apply(harness.ctx, config(dir, { autoStart: true, maxConcurrent: 2 }));
+  handler(harness, "session/event")(session("s1"), { type: "turn/start", data: { turn: 1 } });
+  await tick();
+  assert.equal(harness.spawns.length, 1);
+});
+
+test("config schema allows up to 10 concurrent rounds", () => {
+  const cfg = Config({ enabled: true, chains: [{ id: "x", maxConcurrent: 10 }] });
+  assert.equal(cfg.chains[0].maxConcurrent, 10);
 });
 
 test("autoStart spawns one round when nothing is running", async () => {
