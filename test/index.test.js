@@ -293,6 +293,35 @@ test("keeps spawning through an outage when the box is already ticked", async ()
   assert.equal(statusOf(harness).outagePaused, false);
 });
 
+test("a successful turn clears an outage pause so auto-continue recovery resumes the chain", async () => {
+  const dir = tempDir();
+  seedLedger(dir, ["s1"]);
+  const harness = makeHarness();
+  apply(harness.ctx, config(dir));
+  handler(harness, "session/event")(session("s1"), llmOutage());
+  await tick();
+  assert.equal(harness.spawns.length, 0);
+  assert.equal(statusOf(harness).outagePaused, true);
+  // auto-continue retried the same session and it completed once the proxy was back
+  handler(harness, "session/event")(session("s1"), { type: "turn/end", data: { reason: { kind: "completed" } } });
+  await tick();
+  assert.equal(statusOf(harness).outagePaused, false);
+  assert.equal(harness.spawns.length, 1);
+});
+
+test("outage retry delay is configurable and persisted", async () => {
+  const dir = tempDir();
+  seedLedger(dir, ["s1"]);
+  const harness = makeHarness();
+  apply(harness.ctx, config(dir));
+  const result = await postConfig(harness, { outageRetrySeconds: 120 });
+  assert.equal(result.ok, true);
+  assert.equal(result.config.outageRetrySeconds, 120);
+  assert.equal(statusOf(harness).outageRetrySeconds, 120);
+  const stored = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
+  assert.equal(stored.outageRetrySeconds, 120);
+});
+
 test("a persisted outage pause survives reload and blocks autoStart until ticked", async () => {
   const dir = tempDir();
   seedLedger(dir, ["s1"]);

@@ -31,6 +31,7 @@ const Config = z.object({
   stateDir: z.string().default("").description("Directory for ledgers; empty = ~/.local/state/dsh-round-driver."),
   configFile: z.string().default("").description("Where overrides are saved; empty = ~/.config/dsh-round-driver/config.json."),
   keepSpawningOnOutage: z.boolean().default(false).description("Keep spawning rounds when a round fails because the LLM server is unreachable (503 connect-refused / acp-proxy failure). Default false pauses spawning; tick to resume and keep spawning through outages."),
+  outageRetrySeconds: z.number().step(1).min(1).max(86400).default(300).description("While paused on an LLM outage, probe the model again after this many seconds (one spawn attempt) instead of waiting for a manual tick. A successful turn also clears the pause."),
   chains: z.array(Chain).default([]).description("Independent round chains, one per workspace/prompt."),
 });
 
@@ -664,6 +665,11 @@ function apply(ctx, loaderConfig) {
         turnState.delete(session.id);
         usage.delete(session.id);
         const reason = event.data?.reason ?? {};
+        // A non-outage turn/end proves the model is reachable again (for
+        // example the auto-continue plugin's in-session retry succeeded while
+        // this chain was paused): clear the circuit breaker so the chain can
+        // resume without a manual tick.
+        if (!isLlmOutage(reason) && readOutage()) clearOutage();
         if (reason.kind === "aborted" && !chain.spawnOnAbort) return;
         if (isLlmOutage(reason) && !config.keepSpawningOnOutage) {
           writeOutage({
@@ -747,6 +753,7 @@ function apply(ctx, loaderConfig) {
           stateDir: config.stateDir,
           configFile: config.configFile,
           keepSpawningOnOutage: Boolean(config.keepSpawningOnOutage),
+          outageRetrySeconds: Number(config.outageRetrySeconds ?? 300),
           outagePaused: outagePaused(),
           outage: readOutage(),
           chains,
@@ -784,6 +791,7 @@ function apply(ctx, loaderConfig) {
           if (typeof input.stateDir === "string") next.stateDir = input.stateDir || defaultStateDir();
           if (typeof input.configFile === "string") next.configFile = input.configFile || defaultConfigFile();
           if (typeof input.keepSpawningOnOutage === "boolean") next.keepSpawningOnOutage = input.keepSpawningOnOutage;
+          if (typeof input.outageRetrySeconds === "number" && Number.isFinite(input.outageRetrySeconds)) next.outageRetrySeconds = Math.min(86400, Math.max(1, Math.floor(input.outageRetrySeconds)));
           if (Array.isArray(input.chains)) {
             next.chains = input.chains.map((raw) => {
               const chain = { id: String(raw.id ?? "default"), enabled: Boolean(raw.enabled), titlePrefix: String(raw.titlePrefix ?? "round"), promptFile: String(raw.promptFile ?? ""), prompt: String(raw.prompt ?? ""), cwd: String(raw.cwd ?? ""), agentPreset: String(raw.agentPreset ?? ""), maxConcurrent: Math.max(1, Math.floor(Number(raw.maxConcurrent) || 1)), spawnDelaySeconds: Math.max(0, Math.floor(Number(raw.spawnDelaySeconds) || 0)), spawnOnAbort: Boolean(raw.spawnOnAbort), monitorCommand: String(raw.monitorCommand ?? ""), monitorIntervalSeconds: Math.min(86400, Math.max(1, Math.floor(Number(raw.monitorIntervalSeconds) || 60))), ledgerPath: String(raw.ledgerPath ?? "") };
@@ -839,7 +847,16 @@ function apply(ctx, loaderConfig) {
   // spawnDelaySeconds still spaces the spawns.
   if (config.enabled) {
     topUpTimer = setInterval(() => {
-      if (disposed || !config.enabled || outagePaused()) return;
+      if (disposed || !config.enabled) return;
+      if (outagePaused()) {
+        // Paused on an LLM outage: auto-continue retries the same session with
+        // backoff, so do not spawn fresh sessions every minute. Probe with one
+        // spawn attempt only after outageRetrySeconds have passed.
+        const info = readOutage();
+        const retryMs = Math.max(1, Number(config.outageRetrySeconds) || 300) * 1000;
+        if (Date.now() - Number(info?.at ?? 0) < retryMs) return;
+        clearOutage();
+      }
       for (const chain of config.chains) {
         if (!chain.enabled || chain.monitorCommand) continue;
         if (timers.has(chain.id) || pending.has(chain.id)) continue;
