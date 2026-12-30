@@ -241,6 +241,7 @@ function apply(ctx, loaderConfig) {
   const monitorState = new Map();
   let disposed = false;
   let usageSaveTimer = null;
+  let topUpTimer = null;
 
   // Persistent per-session summary cache: on a plugin reload, unchanged logs
   // are not decompressed + re-parsed again (the old in-memory cache died with
@@ -694,6 +695,7 @@ function apply(ctx, loaderConfig) {
     });
     return () => {
       disposed = true;
+      if (topUpTimer) { clearInterval(topUpTimer); topUpTimer = null; }
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
       clearMonitorTimers();
@@ -828,6 +830,24 @@ function apply(ctx, loaderConfig) {
       if (managedActive(chain).length >= chain.maxConcurrent) continue;
       scheduleSpawn(chain, readLedger(ledgerFor(chain, config)).at(-1)?.sessionId ?? null);
     }
+  }
+
+  // Top-up: autoStart starts one round per chain and turn/end schedules a
+  // single successor, so a chain below maxConcurrent never fills its spare
+  // slot on its own (seen 2026-12-30: cap 2 but only 1 hunter active). Tick
+  // every 20 s and schedule a spawn for any enabled chain with a free slot;
+  // spawnDelaySeconds still spaces the spawns.
+  if (config.enabled) {
+    topUpTimer = setInterval(() => {
+      if (disposed || !config.enabled || outagePaused()) return;
+      for (const chain of config.chains) {
+        if (!chain.enabled || chain.monitorCommand) continue;
+        if (timers.has(chain.id) || pending.has(chain.id)) continue;
+        if (managedActive(chain).length >= chain.maxConcurrent) continue;
+        scheduleSpawn(chain, readLedger(ledgerFor(chain, config)).at(-1)?.sessionId ?? null);
+      }
+    }, 20000);
+    topUpTimer.unref?.();
   }
 }
 
